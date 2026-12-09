@@ -62,6 +62,7 @@ UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
 OFF_WORDS = ("off", "no", "нет", "0", "false")
 
 DRY_RUN = False
+ALWAYS_ON = False  # --loop: всё время ждать сообщений, а не только после переписки
 NOW_OVERRIDE: dt.datetime | None = None  # для тестов
 
 
@@ -1376,7 +1377,7 @@ def event_loop(ctx, had_messages: bool) -> None:
     st = ctx.state
     start = time.time()
     hard = start + SLEEP_WINDOW
-    linger = min(hard, start + LINGER) if had_messages else 0
+    linger = hard if ALWAYS_ON else (min(hard, start + LINGER) if had_messages else 0)
     while True:
         t = now()
         later = send_due(ctx, t)
@@ -1479,23 +1480,30 @@ def run_once() -> int:
 
 
 def main() -> int:
-    global DRY_RUN, SLEEP_WINDOW
+    global DRY_RUN, SLEEP_WINDOW, ALWAYS_ON
     p = argparse.ArgumentParser(description="Свет-бот ДТЭК → Telegram")
-    p.add_argument("--loop", action="store_true", help="работать постоянно")
-    p.add_argument("--interval", type=int, default=300, help="пауза между проверками в --loop, сек")
+    p.add_argument("--loop", action="store_true", help="работать постоянно, отвечать сразу")
+    p.add_argument("--interval", type=int, default=300, help="как часто проверять сайт ДТЭК в --loop, сек")
+    p.add_argument("--max-minutes", type=float, default=0, help="в --loop: завершиться через N минут (0 — никогда)")
     p.add_argument("--dry-run", action="store_true", help="не отправлять, а печатать сообщения")
     args = p.parse_args()
     DRY_RUN = args.dry_run
     if not args.loop:
         return run_once()
-    SLEEP_WINDOW = args.interval
+    SLEEP_WINDOW, ALWAYS_ON = args.interval, True
+    stop_at = time.time() + args.max_minutes * 60 if args.max_minutes else None
     while True:
         started = time.time()
+        if stop_at and stop_at - started < 30:
+            return 0
+        if stop_at:
+            SLEEP_WINDOW = int(max(5, min(args.interval, stop_at - started - 5)))
         try:
             run_once()
         except Exception:
             traceback.print_exc()
-        time.sleep(max(5, args.interval - (time.time() - started)))
+        os.environ["MORNING_NOW"] = ""  # «прислать сводку сейчас» — только один раз
+        time.sleep(max(2, min(5, args.interval - (time.time() - started))))
 
 
 if __name__ == "__main__":

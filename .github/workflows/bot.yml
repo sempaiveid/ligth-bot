@@ -1,9 +1,13 @@
 name: svet-bot
 
+# Бот работает часовыми сменами. В начале каждой смены он ставит в очередь
+# следующую, поэтому всегда на связи и отвечает сразу. Сайт ДТЭК проверяет
+# каждые 5 минут.
+# Остановить: Actions → svet-bot → «…» → Disable workflow.
 on:
   schedule:
-    - cron: "*/10 * * * *"   # каждые 10 минут (GitHub иногда запускает с опозданием)
-  workflow_dispatch:          # кнопка «Run workflow» для ручного запуска
+    - cron: "*/30 * * * *"   # запасной перезапуск, если цепочка смен оборвётся
+  workflow_dispatch:
     inputs:
       morning_now:
         description: "Прислать утреннюю сводку (свет + погода) прямо сейчас"
@@ -12,17 +16,23 @@ on:
 
 permissions:
   contents: read
-  actions: write              # чтобы GitHub не выключил расписание через 60 дней
+  actions: write              # ставить следующую смену и не дать GitHub выключить расписание
 
 concurrency:
   group: svet-bot
-  cancel-in-progress: false
+  cancel-in-progress: false   # новая смена ждёт, пока закончится текущая
 
 jobs:
-  check:
+  bot:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 75
     steps:
+      - name: Queue next shift
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X POST "repos/${{ github.repository }}/actions/workflows/bot.yml/dispatches" -f ref=main
+
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
@@ -36,16 +46,9 @@ jobs:
           key: svet-state-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: svet-state-
 
-      - name: Browser cache (нужен, только если сайт ДТЭК не пускает обычные запросы)
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-chromium-v1
-
-      - name: Check schedule and notify
+      - name: Run bot (1 hour)
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           ADDRESSES: ${{ secrets.ADDRESSES }}      # только для переноса старых настроек
           LEAD_MINUTES: ${{ vars.LEAD_MINUTES || '60' }}
           MIRROR_URL: ${{ vars.MIRROR_URL }}
@@ -54,8 +57,7 @@ jobs:
           WEATHER_LAT: ${{ vars.WEATHER_LAT }}
           WEATHER_LON: ${{ vars.WEATHER_LON }}
           STATE_FILE: state/state.json
-          SLEEP_WINDOW: "540"        # ждать до 9 мин, чтобы напоминание пришло точно вовремя
-        run: python bot.py
+        run: python bot.py --loop --interval 300 --max-minutes 58
 
       - name: Save state
         if: always()
@@ -63,6 +65,10 @@ jobs:
         with:
           path: state
           key: svet-state-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Slow down after a crash
+        if: failure()
+        run: sleep 600
 
       - name: Keep schedule alive
         if: always()
