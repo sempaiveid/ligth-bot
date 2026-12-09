@@ -877,15 +877,23 @@ class Outbox:
             print(f"\n----- сообщение → {uid} -----\n" + text, flush=True)
             return True
         silent = quiet_at_night and (now().hour >= 23 or now().hour < 7)  # ночью без звука
-        try:
-            self.tg.call("sendMessage", chat_id=int(uid), text=text[:4000], parse_mode="HTML",
-                         disable_web_page_preview=True, disable_notification=silent)
-            return True
-        except Exception as e:
-            log(f"не отправилось: {e}")
-            if "blocked" in str(e).lower() or "deactivated" in str(e).lower():
-                self.state["users"].pop(str(uid), None)  # человек заблокировал бота
-            return False
+        err = None
+        for attempt in range(3):
+            try:
+                self.tg.call("sendMessage", chat_id=int(uid), text=text[:4000], parse_mode="HTML",
+                             disable_web_page_preview=True, disable_notification=silent)
+                return True
+            except RuntimeError as e:  # Telegram ответил ошибкой — повтор не поможет
+                err = e
+                break
+            except Exception as e:  # обрыв связи — пробуем ещё
+                err = e
+                log(f"сеть, повтор {attempt + 1}: {type(e).__name__}")
+                time.sleep(2 + 3 * attempt)
+        log(f"не отправилось: {err}")
+        if "blocked" in str(err).lower() or "deactivated" in str(err).lower():
+            self.state["users"].pop(str(uid), None)  # человек заблокировал бота
+        return False
 
     def owner(self, text: str) -> None:
         if self.state.get("owner"):
