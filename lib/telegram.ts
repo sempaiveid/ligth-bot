@@ -20,24 +20,37 @@ export async function tg(method: string, params: Record<string, any> = {}): Prom
   return obj.result;
 }
 
-export type Sender = (uid: string, text: string, quietAtNight?: boolean) => Promise<boolean>;
+export type SendOpts = { quiet?: boolean; markup?: any };
+export type Sender = (uid: string, text: string, opts?: SendOpts) => Promise<boolean>;
 
-/** Отправка с повтором при обрыве сети. Ночью (23–7) напоминания — без звука. */
+/** Вызов Telegram без исключений (правка сообщения, ответ на кнопку): «не изменилось» — не ошибка. */
+export async function tgSoft(method: string, params: Record<string, any>): Promise<any> {
+  if (!TELEGRAM_TOKEN()) return null;
+  try {
+    return await tg(method, params);
+  } catch (e: any) {
+    if (!/not modified/i.test(String(e?.message))) console.log(`${method}:`, String(e?.message || e));
+    return null;
+  }
+}
+
+/** Отправка с повтором при обрыве сети. quiet — ночью (23–7) без звука. */
 export function makeSender(onBlocked: (uid: string) => Promise<void>, log: [string, string][] = []): Sender {
-  return async (uid, text, quietAtNight = false) => {
+  return async (uid, text, opts = {}) => {
     log.push([uid, text]);
     if (!TELEGRAM_TOKEN()) {
       console.log(`→ ${uid}\n${text}\n`);
       return true;
     }
     const h = parts(now()).h;
-    const silent = quietAtNight && (h >= 23 || h < 7);
+    const silent = !!opts.quiet && (h >= 23 || h < 7);
     let err: any = null;
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
         await tg("sendMessage", {
           chat_id: Number(uid), text: text.slice(0, 4000), parse_mode: "HTML",
           link_preview_options: { is_disabled: true }, disable_notification: silent,
+          ...(opts.markup ? { reply_markup: opts.markup } : {}),
         });
         return true;
       } catch (e: any) {

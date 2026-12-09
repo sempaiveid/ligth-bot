@@ -4,7 +4,9 @@ process.env.TELEGRAM_BOT_TOKEN = "fake";
 process.env.CRON_SECRET = "s3cret";
 import assert from "node:assert/strict";
 
-const SENT: { uid: string; text: string; silent: boolean }[] = [];
+const SENT: { uid: string; text: string; silent: boolean; markup?: any }[] = [];
+const EDITS: { text: string; markup?: any }[] = [];
+const ANSWERS: string[] = [];
 const W: any = { fail: false, fact: null, calls: [] as string[] };
 const STREETS: Record<string, string[]> = {
   "м. Одеса": ["вул. Дерибасівська", "просп. Шевченка"],
@@ -22,7 +24,9 @@ globalThis.fetch = (async (input: any, init: any = {}) => {
   const url = String(input);
   if (url.startsWith("https://api.telegram.org/")) {
     const p = JSON.parse(init.body || "{}");
-    if (url.endsWith("/sendMessage")) SENT.push({ uid: String(p.chat_id), text: p.text, silent: !!p.disable_notification });
+    if (url.endsWith("/sendMessage")) SENT.push({ uid: String(p.chat_id), text: p.text, silent: !!p.disable_notification, markup: p.reply_markup });
+    if (url.endsWith("/editMessageText")) EDITS.push({ text: p.text, markup: p.reply_markup });
+    if (url.endsWith("/answerCallbackQuery")) ANSWERS.push(p.text || "");
     return json({ ok: true, result: true });
   }
   if (url === "https://dtek.test/ua/shutdowns") {
@@ -82,11 +86,11 @@ const main = async () => {
   assert.ok(to(m, 111)[0].includes("Привет! Это свет-бот") && to(m, 111)[0].includes("Пришли адрес"));
   m = await say(111, "Лиманка Перлинна 1а");
   show("владелец: адрес", m);
-  assert.ok(to(m, 111).some((t) => t.includes("Лиманка, Перлинна 1/А → очередь <b>5.1</b>") && t.includes("Сейчас по графику света нет до 14:30")));
+  assert.ok(to(m, 111).some((t) => t.includes("Лиманка, Перлинна 1/А → очередь <b>5.1</b>") && t.includes("Сейчас по графику света нет до <b>14:30</b>")));
 
   // 2. Аня: пять /start → один ответ (в одной пачке — каждый вебхук отдельно, поэтому проверяем «привет» + владельцу уведомление)
   m = await say(222, "/start", "Аня");
-  assert.ok(to(m, 111).some((t) => t.includes("подключился(ась): Аня")));
+  assert.ok(to(m, 111).some((t) => t.includes("подключился(ась): <b>Аня</b>")));
   m = await say(222, "/today");
   assert.ok(to(m, 222)[0].includes("У тебя пока нет адресов"));
   m = await say(222, "Лиманка, Перлинна, 1а");
@@ -97,7 +101,7 @@ const main = async () => {
   assert.ok(to(m, 333).some((t) => t.includes("Дерибасівська 5 → очередь <b>3.2</b>")), to(m, 333).join("\n"));
   m = await say(444, "5.1", "Оля");
   assert.ok(to(m, 444)[0].includes("Подписал на очередь 5.1"));
-  m = await say(555, "5"); assert.ok(to(m, 555)[0].includes("5.1</b> или <b>5.2"));
+  m = await say(555, "5"); assert.ok(to(m, 555)[0].includes("Уточни подгруппу") && JSON.stringify(m[m.length - 1].markup).includes("q:5.2"));
   m = await say(666, "Перлинна, 1"); assert.ok(to(m, 666).some((t) => t.includes("есть в нескольких местах")));
   m = await say(777, "Одеса, Дерибасівська, 99"); assert.ok(to(m, 777).some((t) => t.includes("Нет дома «99»") && t.includes("5, 7")));
   m = await say(888, "привет"); assert.ok(to(m, 888)[0].includes("Не понял"));
@@ -108,7 +112,7 @@ const main = async () => {
   at(D, 13, 0);
   m = await tick();
   show("изменение 5.1", m);
-  const changed = new Set(m.filter((x) => x.text.includes("Изменился график")).map((x) => x.uid));
+  const changed = new Set(m.filter((x) => x.text.includes("ДТЭК изменил график")).map((x) => x.uid));
   assert.deepEqual([...changed].sort(), ["111", "222", "444"]);
   assert.ok(to(m, 444)[0].includes("🔌 Очередь <b>5.1</b>") && to(m, 444)[0].includes("было: 10:30–14:30, 21:00–24:00"));
 
@@ -120,14 +124,14 @@ const main = async () => {
   at(D, 14, 41); m = await tick();
   show("свет включили", m);
   assert.deepEqual([...new Set(m.filter((x) => x.text.includes("Свет включили")).map((x) => x.uid))].sort(), ["111", "222", "444"]);
-  assert.ok(to(m, 111).some((t) => t.includes("по графику в 14:30") && t.includes("Следующее отключение: сегодня 19:00–20:00")));
+  assert.ok(to(m, 111).some((t) => t.includes("Свет включили</b> · 14:30") && t.includes("Следующее: <b>сегодня 19:00–20:00</b>")));
 
   // 7. Напоминание с запасом: отключение 19:00, tick в 17:40 → «через 1 ч 20 мин»; второй раз не шлёт
   at(D, 17, 40); m = await tick();
   show("напоминание заранее", m);
-  assert.deepEqual([...new Set(m.filter((x) => x.text.includes("отключение света")).map((x) => x.uid))].sort(), ["111", "222", "444"]);
+  assert.deepEqual([...new Set(m.filter((x) => x.text.includes("отключение</b>")).map((x) => x.uid))].sort(), ["111", "222", "444"]);
   assert.ok(to(m, 111)[0].includes("Через 1 ч 20 мин"));
-  at(D, 17, 55); m = await tick(); assert.equal(m.filter((x) => x.text.includes("отключение света")).length, 0);
+  at(D, 17, 55); m = await tick(); assert.equal(m.filter((x) => x.text.includes("отключение</b>")).length, 0);
 
   // 8. Аварийка по адресу 1/А → только 111 и 222
   HOUSES["с. Лиманка|вул. Перлинна"]["1/А"] = { sub_type: "Екстренні відключення", start_date: "18:10 09.12.2026", end_date: "", sub_type_reason: ["GPV5.1"] };
@@ -145,7 +149,7 @@ const main = async () => {
   assert.ok(to(m, 1010).some((t) => t.includes("Перлинна 1/Б → очередь <b>5.1</b>")), JSON.stringify(m));
 
   // 10. /my, /del1, /stop
-  m = await say(222, "/my"); assert.ok(to(m, 222)[0].includes("1. Лиманка, Перлинна 1/А · очередь 5.1 — удалить: /del1"));
+  m = await say(222, "/my"); assert.ok(to(m, 222)[0].includes("1. Лиманка, Перлинна 1/А — очередь <b>5.1</b>"));
   m = await say(333, "/del1"); assert.ok(to(m, 333)[0].includes("Удалил: Дерибасівська 5"));
   m = await say(888, "/stop"); assert.ok(to(m, 888)[0].includes("Отписал"));
   assert.equal(await store.hget("users", "888"), null);
@@ -180,6 +184,44 @@ const main = async () => {
   assert.ok(!bot.checkSecret(new Request("https://x/api/tick?key=nope")));
   assert.match(bot.webhookSecret(), /^[0-9a-f]{48}$/);
 
+
+  // 15. Кнопки: главная клавиатура после подписки, шкала, переключение дня, удаление, настройки
+  const cb = async (uid: number, data: string) => {
+    SENT.length = 0; EDITS.length = 0; ANSWERS.length = 0;
+    await bot.handleWebhook({ update_id: ++uidN, callback_query: { id: "cq" + uidN, from: { id: uid }, data,
+      message: { message_id: 77, chat: { id: uid, type: "private" } } } }, store);
+    return { sent: [...SENT], edits: [...EDITS], answers: [...ANSWERS] };
+  };
+  at(D2, 9, 0);
+  m = await say(2020, "Лиманка, Перлинна, 1а", "Тест");
+  const ok = m.find((x) => x.text.includes("Готово"))!;
+  assert.ok(ok.markup?.keyboard?.flat().some((b: any) => b.text === "💡 Сегодня"), "нет главной клавиатуры");
+  assert.match(ok.text, /<code>00<\/code> [🟩🟥🟧🟨]{12}/u);
+  m = await say(2020, "💡 Сегодня");
+  assert.ok(m[0].text.includes("📅 <b>Сегодня") && m[0].text.includes("🟩 свет") && JSON.stringify(m[0].markup).includes("day:1"));
+  let r = await cb(2020, "day:1");
+  assert.ok(r.edits[0]?.text.includes("Завтра") && JSON.stringify(r.edits[0].markup).includes("• Завтра •"), JSON.stringify(r));
+  m = await say(2020, "🏠 Мои адреса");
+  assert.ok(JSON.stringify(m[0].markup).includes("del:"), JSON.stringify(m[0].markup));
+  r = await cb(2020, "pick");
+  assert.ok(JSON.stringify(r.sent[0].markup).includes("q:6.2"));
+  r = await cb(2020, "q:3.2");
+  assert.ok(r.sent.some((x) => x.text.includes("Подписал на очередь 3.2")));
+  const delKey = JSON.parse(await store.hget("users", "2020")).subs[1].group;
+  r = await cb(2020, `del:${delKey}`);
+  assert.ok(r.answers[0].includes("Удалил") && !r.edits[0].text.includes("очередь 3.2"), JSON.stringify(r));
+  // настройки: предупреждать за 90 мин, сводку выключить
+  m = await say(2020, "⚙️ Настройки");
+  assert.ok(m[0].text.includes("Настройки") && JSON.stringify(m[0].markup).includes("set:lead"));
+  r = await cb(2020, "set:lead"); r = await cb(2020, "set:morning");
+  const st2020 = JSON.parse(await store.hget("users", "2020"));
+  assert.equal(st2020.settings.lead, 90); assert.equal(st2020.settings.morning, false);
+  assert.ok(r.edits[0].text.includes("Предупреждаю за <b>1,5 ч</b>") && JSON.stringify(r.edits[0].markup).includes("▫️ Утренняя"));
+  // статус показывает «через сколько»
+  m = await say(2020, "📊 Сейчас");
+  assert.ok(m[0].text.includes("Что сейчас") && (m[0].text.includes("через") || m[0].text.includes("ещё")), m[0].text);
+  show("статус", m);
+  r = await cb(9999, "day:0"); assert.equal(r.answers[0], "Нажми /start");
   console.log("\nNEXT-ВЕРСИЯ: ВСЁ ОК");
 };
 main().catch((e) => { console.error(e); process.exit(1); });

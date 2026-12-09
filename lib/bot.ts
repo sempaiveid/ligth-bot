@@ -6,18 +6,19 @@ import {
 import { AddressError, addrId, addrLabel, houseInfo, parseUserText, resolveText, type Resolved } from "./address";
 import { Dtek, SourceError } from "./dtek";
 import {
-  dayTitle, fmtDay, fmtDur, fmtEnd, groupDays, horizonOf, isUnscheduled, relDay, Sched, shortDay, showGroup,
+  dayTitle, fmtDay, fmtDur, fmtEnd, groupDays, horizonOf, isUnscheduled, LEGEND, relDay, Sched, shortDay, showGroup,
   timeline,
 } from "./schedule";
 import { getStore, type Store } from "./store";
-import { makeSender, type Sender } from "./telegram";
+import { makeSender, tgSoft, type Sender } from "./telegram";
 import { addDays, diffDays, hhmm, localToMs, now, parts, today } from "./time";
 import { weatherText } from "./weather";
 
-// ---------------------------------------------------------------- состояние
+// ================================================================ состояние
 
 type Sub = { addr?: string; group?: string; since: number };
-type User = { name: string; subs: Sub[]; joined: number };
+type Settings = { lead?: number; morning?: boolean; on?: boolean; quiet?: boolean };
+type User = { name: string; subs: Sub[]; joined: number; settings?: Settings };
 type Addr = Resolved & { group: string | null; home: string };
 type State = {
   users: Record<string, User>; addrs: Record<string, Addr>; gsched: Record<string, Sched>;
@@ -64,9 +65,20 @@ class Ctx {
 
 const esc = (s: string) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
-// ---------------------------------------------------------------- подписки
+// ================================================================ настройки пользователя
+
+const LEADS = [30, 60, 90, 120];
+const prefs = (u?: User) => ({
+  lead: u?.settings?.lead ?? LEAD_MIN,
+  morning: MORNING_ON && u?.settings?.morning !== false,
+  on: NOTIFY_ON && u?.settings?.on !== false,
+  quiet: u?.settings?.quiet !== false,
+});
+
+// ================================================================ подписки
 
 const subGroup = (st: State, s: Sub) => (s.addr ? st.addrs[s.addr]?.group ?? null : s.group ?? null);
+const subKey = (s: Sub) => s.addr || s.group || "";
 const subLabel = (st: State, s: Sub) =>
   s.addr && st.addrs[s.addr] ? addrLabel(st.addrs[s.addr]) : `очередь ${showGroup(s.group || "?")}`;
 
@@ -99,92 +111,142 @@ function userCity(st: State, uid: string): string {
 const personName = (c: any) =>
   ([c.first_name, c.last_name].filter(Boolean).join(" ") || "без имени") + (c.username ? ` (@${c.username})` : "");
 const homeUnscheduled = (a?: Addr) => !!a?.home && isUnscheduled(a.home.split("|")[0]);
+const inWords = (ms: number) => (ms < 60000 ? "меньше минуты" : fmtDur(ms / 60000));
 
-// ---------------------------------------------------------------- тексты
+// ================================================================ кнопки
+
+const BTN = { today: "💡 Сегодня", tomorrow: "📅 Завтра", now: "📊 Сейчас", weather: "🌤 Погода", my: "🏠 Мои адреса", settings: "⚙️ Настройки" };
+const MAIN_KB = {
+  keyboard: [[{ text: BTN.today }, { text: BTN.tomorrow }], [{ text: BTN.now }, { text: BTN.weather }],
+    [{ text: BTN.my }, { text: BTN.settings }]],
+  resize_keyboard: true, is_persistent: true, input_field_placeholder: "Адрес или очередь, например 5.1",
+};
+const inline = (rows: { text: string; data: string }[][]) =>
+  ({ inline_keyboard: rows.map((r) => r.map((b) => ({ text: b.text, callback_data: b.data }))) });
+const dayKb = (sel: 0 | 1) => inline([[
+  { text: sel === 0 ? "• Сегодня •" : "Сегодня", data: "day:0" },
+  { text: sel === 1 ? "• Завтра •" : "Завтра", data: "day:1" },
+]]);
+const QUEUES = ["1.1", "1.2", "2.1", "2.2", "3.1", "3.2", "4.1", "4.2", "5.1", "5.2", "6.1", "6.2"];
+const queueKb = () => inline([0, 1, 2].map((r) => QUEUES.slice(r * 4, r * 4 + 4).map((q) => ({ text: q, data: `q:${q}` }))));
+const startKb = () => inline([[{ text: "🔢 Выбрать очередь", data: "pick" }]]);
+
+function myKb(st: State, uid: string) {
+  const subs = st.users[uid]?.subs || [];
+  const rows = subs.map((s) => [{ text: `✖️ ${subLabel(st, s)}`.slice(0, 60), data: `del:${subKey(s)}` }]);
+  rows.push([{ text: "➕ Адрес", data: "add" }, { text: "🔢 Очередь", data: "pick" }]);
+  return inline(rows);
+}
+function settingsKb(u: User) {
+  const p = prefs(u), yes = (b: boolean) => (b ? "✅" : "▫️");
+  const rows = [[{ text: `⏰ Предупреждать за ${fmtDur(p.lead)}`, data: "set:lead" }]];
+  if (MORNING_ON) rows.push([{ text: `${yes(p.morning)} Утренняя сводка ${MORNING_TIME}`, data: "set:morning" }]);
+  if (NOTIFY_ON) rows.push([{ text: `${yes(p.on)} «Свет включили»`, data: "set:on" }]);
+  rows.push([{ text: `${yes(p.quiet)} Ночью без звука (23–7)`, data: "set:quiet" }]);
+  return inline(rows);
+}
+
+// ================================================================ тексты
 
 const featuresText = () =>
-  `Предупреждаю за ${fmtDur(LEAD_MIN)} до отключения${NOTIFY_ON ? ", пишу «свет включили»" : ""}, ` +
-  "сообщаю, когда ДТЭК меняет график и публикует график на завтра" +
-  (MORNING_ON ? `, а около ${MORNING_TIME} присылаю сводку: свет и погода на день.` : ".");
+  "Что я делаю:\n" +
+  "⏰ предупреждаю перед отключением\n" +
+  (NOTIFY_ON ? "💡 пишу, когда по графику включают свет\n" : "") +
+  "🔄 сообщаю, когда ДТЭК меняет график, и присылаю график на завтра\n" +
+  "⚡ предупреждаю о внеплановых отключениях по адресу" +
+  (MORNING_ON ? `\n☀️ около ${MORNING_TIME} — сводка: свет и погода на день` : "");
 
-const HOW_TO = "Пришли адрес одной строкой: <b>населённый пункт, улица, дом</b>, например «Лиманка, Перлинна, 1а». " +
-  "Если это Одесса, город можно не писать: «Дерибасівська, 5». Или просто номер очереди, например <b>5.1</b>.";
+const HOW_TO = "📍 Пришли адрес одной строкой:\n<b>населённый пункт, улица, дом</b>\n" +
+  "<i>например: Лиманка, Перлинна, 1а</i>\n\nЕсли это Одесса, город можно не писать: <i>Дерибасівська, 5</i>.\n" +
+  "Или выбери номер очереди кнопкой ниже.";
 
-const HELP = "<b>Команды</b>\n/today — свет сегодня\n/tomorrow — завтра\n/status — что сейчас\n/weather — погода\n" +
-  "/morning — утренняя сводка\n/my — мои адреса\n/stop — отписаться от всего\n\n" +
-  "Добавить адрес — просто пришли его, например «Лиманка, Перлинна, 1а» или «5.1».";
+const HELP = "<b>Как пользоваться</b>\n" +
+  `Кнопки внизу: ${Object.values(BTN).join(" · ")}\n\n` +
+  "Добавить адрес — просто пришли его, например «Лиманка, Перлинна, 1а», или номер очереди «5.1».\n\n" +
+  "Команды: /today /tomorrow /status /weather /morning /my /settings /stop";
 
 function myText(st: State, uid: string): string {
   const subs = st.users[uid]?.subs || [];
-  if (!subs.length) return "У тебя пока нет адресов. " + HOW_TO;
-  return ["📋 <b>Твои адреса и очереди</b>", ...subs.map((s, i) => {
+  if (!subs.length) return "У тебя пока нет адресов.\n\n" + HOW_TO;
+  return ["🏠 <b>Твои адреса и очереди</b>", "", ...subs.map((s, i) => {
     const g = subGroup(st, s);
-    const tail = g && s.addr ? ` · очередь ${showGroup(g)}` : g ? "" : " · вне графика";
-    return `${i + 1}. ${esc(subLabel(st, s))}${tail} — удалить: /del${i + 1}`;
-  })].join("\n");
+    const tail = g && s.addr ? ` — очередь <b>${showGroup(g)}</b>` : g ? "" : " — <i>вне графика</i>";
+    return `${i + 1}. ${esc(subLabel(st, s))}${tail}`;
+  }), "", "<i>Нажми ✖️, чтобы удалить. До 5 адресов.</i>"].join("\n");
 }
 
 function welcomeText(st: State, uid: string): string {
-  const lines = ["👋 <b>Привет! Это свет-бот</b> — графики отключений ДТЭК Одесские электросети.", "", featuresText(), ""];
-  if (st.users[uid]?.subs?.length) lines.push(myText(st, uid), "", "Добавить ещё — просто пришли адрес или очередь.");
-  else lines.push(HOW_TO);
-  return lines.join("\n");
+  const has = !!st.users[uid]?.subs?.length;
+  return ["👋 <b>Привет! Это свет-бот</b>", "Графики отключений <b>ДТЭК Одесские электросети</b>.", "",
+    featuresText(), "", has ? myText(st, uid) : HOW_TO].join("\n");
 }
 
 function scheduleBlock(st: State, g: string, t: string): string {
   const sched = st.gsched[g] || {};
   const days = Object.keys(sched).sort().filter((d) => diffDays(d, t) >= 0);
-  return days.length ? days.map((d) => fmtDay(sched[d], d, t)).join("\n\n") : "Графика пока нет.";
+  return days.length ? days.map((d) => fmtDay(sched[d], d, t)).join("\n\n") : "⏳ Графика пока нет.";
 }
 
 const currentOff = (st: State, g: string, t: number) =>
   timeline(st.gsched[g] || {}).find((x) => x.k === "0" && x.s <= t && t < x.e);
 
 function reminderText(line: string, s: number, e: number, t: number): string {
-  const mins = (s - t) / 60000;
-  const head = mins >= 1 ? `⏰ <b>Через ${fmtDur(mins)} отключение света</b>` : "🔴 <b>Сейчас по графику нет света</b>";
   const ref = parts(s).date;
-  return `${head}\n${line}\n🔴 ${hhmm(s)}–${fmtEnd(e, ref)} · ${fmtDur((e - s) / 60000)}\n💡 По графику свет вернётся в ${fmtEnd(e, ref)}`;
+  const head = s - t >= 60000 ? `⏰ <b>Через ${inWords(s - t)} отключение</b>` : "🔴 <b>Сейчас по графику нет света</b>";
+  return `${head}\n${line}\n\n🔴 <b>${hhmm(s)} – ${fmtEnd(e, ref)}</b> · ${fmtDur((e - s) / 60000)}\n💡 Свет по графику вернётся в <b>${fmtEnd(e, ref)}</b>`;
+}
+
+function nextLine(tl: ReturnType<typeof timeline>, after: number, t: number): string {
+  const later = tl.find((x) => x.k === "0" && x.s >= after);
+  if (!later) return "✨ Дальше отключений в графике нет";
+  return `⏭ Следующее: <b>${relDay(parts(later.s).date, today(t))} ${hhmm(later.s)}–${fmtEnd(later.e, parts(later.s).date)}</b>` +
+    (later.s > t ? ` · через ${inWords(later.s - t)}` : "");
 }
 
 function powerOnText(st: State, line: string, iv: { s: number; e: number }, tl: ReturnType<typeof timeline>, idx: number,
   addrs: string[], t: number): string {
   const { s, e } = iv;
-  const lines = [`💡 <b>Свет включили</b> — по графику в ${hhmm(e)}`, line,
+  const lines = [`💡 <b>Свет включили</b> · ${hhmm(e)}`, line, "",
     `Без света было ${fmtDur((e - s) / 60000)} (${hhmm(s)}–${fmtEnd(e, parts(s).date)})`];
   const nxt = tl[idx + 1];
   if (nxt && nxt.k === "?" && nxt.s === e) lines.push(`🟡 Но до ${fmtEnd(nxt.e, parts(e).date)} возможно отключение`);
-  const later = tl.find((x) => x.k === "0" && x.s >= e);
-  lines.push(later ? `Следующее отключение: ${relDay(parts(later.s).date, today(t))} ${hhmm(later.s)}–${fmtEnd(later.e, parts(later.s).date)}`
-    : "Дальше отключений в графике нет");
+  lines.push(nextLine(tl, e, t));
   for (const aid of addrs) if (homeUnscheduled(st.addrs[aid])) lines.push(`⚠️ Но ДТЭК показывает по адресу: ${esc(st.addrs[aid].home.split("|")[0])}`);
   return lines.join("\n");
 }
 
 function statusText(st: State, uid: string, t: number): string {
-  const lines = ["📊 <b>Статус</b>"];
-  if (st.meta.fact_at) lines.push(`Проверка графика: ${dayTitle(today(+st.meta.fact_at), today(t))} ${hhmm(+st.meta.fact_at)}`);
-  if (+st.meta.fail) lines.push(`⚠️ Последние ${st.meta.fail} попыток получить график не удались`);
-  if (st.meta.last_update) lines.push(`ДТЭК обновил график: ${esc(st.meta.last_update)}`);
   const ug = userGroups(st, uid);
+  const lines = ["📊 <b>Что сейчас</b>"];
   for (const [g, info] of Object.entries(ug)) {
     lines.push("", groupLine(g, info.labels));
-    const tl = timeline(st.gsched[g] || {}).filter((x) => x.k === "0" && x.e > t);
-    const cur = tl.find((x) => x.s <= t && t < x.e);
-    lines.push(cur ? `Сейчас: 🔴 по графику света нет до ${fmtEnd(cur.e, today(t))}` : "Сейчас: 🟢 по графику свет есть");
-    const nxt = tl.find((x) => x.s > t);
-    if (nxt) lines.push(`Следующее отключение: ${relDay(parts(nxt.s).date, today(t))} ${hhmm(nxt.s)}–${fmtEnd(nxt.e, parts(nxt.s).date)}`);
-    else if (!cur) lines.push("Отключений в известном графике больше нет");
+    const tl = timeline(st.gsched[g] || {});
+    const cur = tl.find((x) => x.k === "0" && x.s <= t && t < x.e);
+    lines.push(cur ? `🔴 <b>Света нет</b> по графику до <b>${fmtEnd(cur.e, today(t))}</b> · ещё ${inWords(cur.e - t)}`
+      : "🟢 <b>Свет есть</b> по графику");
+    lines.push(nextLine(tl, cur ? cur.e : t, t));
     for (const aid of info.addrs) if (homeUnscheduled(st.addrs[aid])) lines.push(`⚡ ${esc(st.addrs[aid].home.replace(/\|/g, " "))}`);
   }
   if (!Object.keys(ug).length) lines.push("", HOW_TO);
+  const foot: string[] = [];
+  if (st.meta.fact_at) foot.push(`проверено ${hhmm(+st.meta.fact_at)}`);
+  if (st.meta.last_update) foot.push(`ДТЭК обновил ${esc(st.meta.last_update)}`);
+  if (foot.length) lines.push("", `<i>${foot.join(" · ")}</i>`);
+  if (+st.meta.fail) lines.push(`⚠️ <i>Последние ${st.meta.fail} попыток получить график не удались</i>`);
   return lines.join("\n");
 }
 
 function dayText(st: State, uid: string, day: string, t: string): string {
-  const parts_ = Object.entries(userGroups(st, uid)).map(([g, info]) =>
+  const blocks = Object.entries(userGroups(st, uid)).map(([g, info]) =>
     `${groupLine(g, info.labels)}\n${fmtDay(st.gsched[g]?.[day], day, t)}`);
-  return parts_.join("\n\n") || HOW_TO;
+  return blocks.length ? blocks.join("\n\n") + `\n\n${LEGEND}` : "У тебя пока нет адресов.\n\n" + HOW_TO;
+}
+
+function settingsText(u: User): string {
+  const p = prefs(u);
+  return ["⚙️ <b>Настройки</b>", "Нажми на пункт, чтобы изменить.", "",
+    `⏰ Предупреждаю за <b>${fmtDur(p.lead)}</b> до отключения`,
+    "<i>Проверка графика идёт раз в 15 минут, поэтому напоминание может прийти чуть раньше.</i>"].join("\n");
 }
 
 const WD_FULL = ["Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота", "Воскресенье"];
@@ -192,20 +254,20 @@ const MONTHS = ["января", "февраля", "марта", "апреля", 
 
 async function morningText(ctx: Ctx, uid: string, t: number): Promise<string> {
   const st = ctx.st, p = parts(t), day = p.date;
-  const out = [`☀️ <b>Доброе утро!</b> ${WD_FULL[p.wd]}, ${p.d} ${MONTHS[p.m - 1]}`];
+  const out = [`☀️ <b>Доброе утро!</b>\n${WD_FULL[p.wd]}, ${p.d} ${MONTHS[p.m - 1]}`];
   for (const [g, info] of Object.entries(userGroups(st, uid))) {
-    const head = "💡 <b>Свет</b> · " + (info.labels.length ? esc(info.labels.join("; ")) + " · " : "") + `очередь ${showGroup(g)}`;
-    let body = fmtDay(st.gsched[g]?.[day], day, day, false);
+    const tl = timeline(st.gsched[g] || {});
     const cur = currentOff(st, g, t);
-    if (cur) body = `Сейчас света нет до ${fmtEnd(cur.e, day)}\n` + body;
+    let body = groupLine(g, info.labels) + "\n" + fmtDay(st.gsched[g]?.[day], day, day, false);
+    body += "\n" + (cur ? `🔴 Сейчас света нет до <b>${fmtEnd(cur.e, day)}</b>` : nextLine(tl, t, t));
     for (const aid of info.addrs) if (homeUnscheduled(st.addrs[aid])) body += `\n⚡ ${esc(st.addrs[aid].home.replace(/\|/g, " "))}`;
-    out.push(`${head}\n${body}`);
+    out.push(body);
   }
   out.push(await weatherText(ctx.store, userCity(st, uid), day, p.h));
   return out.join("\n\n");
 }
 
-// ---------------------------------------------------------------- сообщения пользователей
+// ================================================================ сообщения пользователей
 
 async function ensureGroup(ctx: Ctx, g: string) {
   if (ctx.st.gsched[g] || !ctx.fact) return;
@@ -213,21 +275,29 @@ async function ensureGroup(ctx: Ctx, g: string) {
   await ctx.store.hsetnx("gsched", g, JSON.stringify(ctx.st.gsched[g]));
 }
 
+const doneTail = "\n\n✨ Готово — дальше я пишу сам. Кнопки внизу: график, статус, погода, настройки.";
+
 async function addSubscription(ctx: Ctx, uid: string, text: string, fromPending = false) {
   const st = ctx.st, u = st.users[uid];
   const p = parseUserText(text);
-  if (!p || p.kind === "need_house") return void (await ctx.send(uid, (p ? "Не хватает номера дома. " : "Не понял 🙂 ") + HOW_TO));
-  if (p.kind === "ask_sub") return void (await ctx.send(uid, `Уточни подгруппу: <b>${p.n}.1</b> или <b>${p.n}.2</b>?`));
-  if (u.subs.length >= MAX_SUBS) return void (await ctx.send(uid, `Можно до ${MAX_SUBS} адресов. Удали лишний в /my.`));
+  if (!p || p.kind === "need_house") {
+    return void (await ctx.send(uid, (p ? "🤔 Не хватает номера дома.\n\n" : "🤔 Не понял.\n\n") + HOW_TO, { markup: startKb() }));
+  }
+  if (p.kind === "ask_sub") {
+    return void (await ctx.send(uid, `Уточни подгруппу очереди ${p.n}:`, {
+      markup: inline([[{ text: `${p.n}.1`, data: `q:${p.n}.1` }, { text: `${p.n}.2`, data: `q:${p.n}.2` }]]),
+    }));
+  }
+  if (u.subs.length >= MAX_SUBS) return void (await ctx.send(uid, `Можно до ${MAX_SUBS} адресов. Удали лишний в «${BTN.my}».`));
   const t = now(), td = today(t);
-  const tail = `${featuresText()}\n\nЕщё адрес — просто пришли его. /my — список · /help — команды`;
   if (p.kind === "group") {
-    if (u.subs.some((s) => s.group === p.group)) return void (await ctx.send(uid, `Очередь ${showGroup(p.group)} уже есть в /my.`));
+    if (u.subs.some((s) => s.group === p.group)) return void (await ctx.send(uid, `Очередь ${showGroup(p.group)} уже есть в «${BTN.my}».`));
     u.subs.push({ group: p.group, since: t });
     await ctx.saveUser(uid);
     if (!ctx.fact) await ctx.dtek.ready();
     await ensureGroup(ctx, p.group);
-    return void (await ctx.send(uid, `✅ <b>Подписал на очередь ${showGroup(p.group)}</b>\n\n${scheduleBlock(st, p.group, td)}\n\n${tail}`));
+    return void (await ctx.send(uid, `✅ <b>Подписал на очередь ${showGroup(p.group)}</b>\n\n${scheduleBlock(st, p.group, td)}${doneTail}`,
+      { markup: MAIN_KB }));
   }
   if (!fromPending) await ctx.send(uid, "🔎 Ищу адрес в базе ДТЭК…");
   let res: Resolved, info;
@@ -236,18 +306,18 @@ async function addSubscription(ctx: Ctx, uid: string, text: string, fromPending 
     res = await resolveText(ctx.dtek, p.city, p.street, p.house);
     info = houseInfo((await ctx.dtek.houses(res.city, res.street))[res.house]);
   } catch (e: any) {
-    if (e instanceof AddressError) return void (await ctx.send(uid, `🤔 ${esc(e.message)}\n\n${HOW_TO}`));
+    if (e instanceof AddressError) return void (await ctx.send(uid, `🤔 ${esc(e.message)}\n\n${HOW_TO}`, { markup: startKb() }));
     console.log("поиск адреса:", String(e?.message || e).slice(0, 300));
     if (!fromPending) {
       const pend = [...(st.pending[uid] || []), text];
       st.pending[uid] = pend;
       await ctx.store.hset("pending", { [uid]: JSON.stringify(pend) });
-      await ctx.send(uid, "Сайт ДТЭК сейчас не отвечает. Адрес запомнил — проверю при следующей проверке графика и напишу.");
+      await ctx.send(uid, "⏳ Сайт ДТЭК сейчас не отвечает. Адрес запомнил — проверю при следующей проверке графика и напишу.");
     }
     return;
   }
   const aid = addrId(res);
-  if (u.subs.some((s) => s.addr === aid)) return void (await ctx.send(uid, `Этот адрес уже есть: ${esc(addrLabel(res))}. /my — список`));
+  if (u.subs.some((s) => s.addr === aid)) return void (await ctx.send(uid, `Этот адрес уже есть: ${esc(addrLabel(res))}.`));
   const g = info.groups[0] || null;
   const sig = info.subType ? [info.subType, info.start, info.end].join("|") : "";
   st.addrs[aid] = { ...res, group: g, home: sig };
@@ -257,19 +327,32 @@ async function addSubscription(ctx: Ctx, uid: string, text: string, fromPending 
   const label = esc(addrLabel(res));
   if (!g) {
     return void (await ctx.send(uid, `✅ Добавил <b>${label}</b>.\nДТЭК не относит этот дом ни к одной очереди — по графику его ` +
-      "не отключают. Если появится внеплановое отключение, сообщу."));
+      "не отключают. Если появится внеплановое отключение, сообщу.", { markup: MAIN_KB }));
   }
   await ensureGroup(ctx, g);
-  let msg = `✅ <b>Готово!</b> ${label} → очередь <b>${showGroup(g)}</b>\n\n`;
+  let msg = `✅ <b>Готово!</b>\n🏠 ${label} → очередь <b>${showGroup(g)}</b>\n\n`;
   const cur = currentOff(st, g, t);
-  if (cur) msg += `🔴 Сейчас по графику света нет до ${fmtEnd(cur.e, td)}\n\n`;
+  if (cur) msg += `🔴 Сейчас по графику света нет до <b>${fmtEnd(cur.e, td)}</b>\n\n`;
   if (sig && isUnscheduled(info.subType)) msg += `⚡ ${esc(sig.replace(/\|/g, " "))}\n\n`;
-  await ctx.send(uid, `${msg}${scheduleBlock(st, g, td)}\n\n${tail}`);
+  await ctx.send(uid, `${msg}${scheduleBlock(st, g, td)}\n\n${LEGEND}${doneTail}`, { markup: MAIN_KB });
 }
 
-async function handleUpdate(ctx: Ctx, upd: any) {
+/** Текст кнопки/команды → действие. */
+function intent(text: string): string {
+  const low = text.toLowerCase().trim();
+  const cmd = low.startsWith("/") ? low.split(/\s+/)[0].split("@")[0] : "";
+  if (cmd) return cmd;
+  const byBtn: Record<string, string> = {
+    [BTN.today.toLowerCase()]: "/today", [BTN.tomorrow.toLowerCase()]: "/tomorrow", [BTN.now.toLowerCase()]: "/status",
+    [BTN.weather.toLowerCase()]: "/weather", [BTN.my.toLowerCase()]: "/my", [BTN.settings.toLowerCase()]: "/settings",
+    "сегодня": "/today", "сьогодні": "/today", "завтра": "/tomorrow", "погода": "/weather", "статус": "/status",
+    "сейчас": "/status", "настройки": "/settings", "мои адреса": "/my",
+  };
+  return byBtn[low] || "";
+}
+
+async function handleMessage(ctx: Ctx, msg: any) {
   const st = ctx.st;
-  const msg = upd?.message || {};
   const chat = msg.chat || {};
   if (chat.type !== "private" || !chat.id) return;
   const uid = String(chat.id), text = String(msg.text || "").trim();
@@ -278,49 +361,96 @@ async function handleUpdate(ctx: Ctx, upd: any) {
     st.users[uid] = { name: personName(chat), subs: [], joined: now() };
     await ctx.saveUser(uid);
     if (await ctx.store.hsetnx("meta", "owner", uid)) st.meta.owner = uid;
-    else { st.meta.owner ||= (await ctx.store.hget("meta", "owner")) || ""; await ctx.owner(`👤 К свет-боту подключился(ась): ${esc(personName(chat))}`); }
+    else { st.meta.owner ||= (await ctx.store.hget("meta", "owner")) || ""; await ctx.owner(`👤 К свет-боту подключился(ась): <b>${esc(personName(chat))}</b>`); }
   }
   const u = st.users[uid];
-  const low = text.toLowerCase();
-  const cmd = low.startsWith("/") ? low.split(/\s+/)[0].split("@")[0] : "";
+  const cmd = intent(text);
   const t = now(), td = today(t);
-  const needsSubs = ["/today", "/tomorrow", "/status", "/morning", "/my", "/list"].includes(cmd) || cmd.startsWith("/del");
+  const needsSubs = ["/today", "/tomorrow", "/status", "/morning"].includes(cmd);
   if (needsSubs && !u.subs.length) {
-    if (!ctx.prompted.has(uid)) { await ctx.send(uid, "У тебя пока нет адресов. " + HOW_TO); ctx.prompted.add(uid); }
+    if (!ctx.prompted.has(uid)) { await ctx.send(uid, "У тебя пока нет адресов.\n\n" + HOW_TO, { markup: startKb() }); ctx.prompted.add(uid); }
     return;
   }
   switch (true) {
     case cmd === "/start":
       if (ctx.prompted.has(uid) && !u.subs.length) return;
       ctx.prompted.add(uid);
-      return void (await ctx.send(uid, welcomeText(st, uid)));
-    case cmd === "/help": return void (await ctx.send(uid, HELP));
-    case cmd === "/my" || cmd === "/list": return void (await ctx.send(uid, myText(st, uid)));
+      return void (await ctx.send(uid, welcomeText(st, uid), { markup: u.subs.length ? MAIN_KB : startKb() }));
+    case cmd === "/help": return void (await ctx.send(uid, HELP, { markup: MAIN_KB }));
+    case cmd === "/my" || cmd === "/list": return void (await ctx.send(uid, myText(st, uid), { markup: myKb(st, uid) }));
+    case cmd === "/settings": return void (await ctx.send(uid, settingsText(u), { markup: settingsKb(u) }));
     case cmd.startsWith("/del"): {
-      const num = cmd.slice(4) || low.split(/\s+/)[1] || "";
-      const n = Number(num);
+      const n = Number(cmd.slice(4) || text.split(/\s+/)[1] || "");
       if (Number.isInteger(n) && n >= 1 && n <= u.subs.length) {
         const [gone] = u.subs.splice(n - 1, 1);
         await ctx.saveUser(uid);
-        return void (await ctx.send(uid, `Удалил: ${esc(subLabel(st, gone))}.\n\n${myText(st, uid)}`));
+        await ctx.send(uid, `🗑 Удалил: ${esc(subLabel(st, gone))}`);
       }
-      return void (await ctx.send(uid, myText(st, uid)));
+      return void (await ctx.send(uid, myText(st, uid), { markup: myKb(st, uid) }));
     }
     case cmd === "/stop":
       delete st.users[uid];
       await ctx.store.hdel("users", uid);
-      return void (await ctx.send(uid, "Отписал от всех уведомлений. Чтобы вернуться — нажми /start."));
-    case cmd === "/today" || low === "сегодня" || low === "сьогодні": return void (await ctx.send(uid, dayText(st, uid, td, td)));
-    case cmd === "/tomorrow" || low === "завтра": return void (await ctx.send(uid, dayText(st, uid, addDays(td, 1), td)));
+      return void (await ctx.send(uid, "👋 Отписал от всех уведомлений. Чтобы вернуться — нажми /start.", { markup: { remove_keyboard: true } }));
+    case cmd === "/today": return void (await ctx.send(uid, dayText(st, uid, td, td), { markup: dayKb(0) }));
+    case cmd === "/tomorrow": return void (await ctx.send(uid, dayText(st, uid, addDays(td, 1), td), { markup: dayKb(1) }));
     case cmd === "/status": return void (await ctx.send(uid, statusText(st, uid, t)));
-    case cmd === "/weather" || low === "погода": return void (await ctx.send(uid, await weatherText(ctx.store, userCity(st, uid), td, parts(t).h)));
+    case cmd === "/weather": return void (await ctx.send(uid, await weatherText(ctx.store, userCity(st, uid), td, parts(t).h)));
     case cmd === "/morning": return void (await ctx.send(uid, await morningText(ctx, uid, t)));
-    case !!cmd: return void (await ctx.send(uid, HELP));
+    case cmd.startsWith("/"): return void (await ctx.send(uid, HELP, { markup: u.subs.length ? MAIN_KB : startKb() }));
     default: return addSubscription(ctx, uid, text);
   }
 }
 
-// ---------------------------------------------------------------- изменения на сайте → уведомления
+/** Нажатие inline-кнопки. */
+async function handleCallback(ctx: Ctx, cq: any) {
+  const st = ctx.st;
+  const uid = String(cq.from?.id || cq.message?.chat?.id || "");
+  const chatId = cq.message?.chat?.id, mid = cq.message?.message_id;
+  const data = String(cq.data || "");
+  const edit = (text: string, markup?: any) =>
+    tgSoft("editMessageText", { chat_id: chatId, message_id: mid, text, parse_mode: "HTML",
+      link_preview_options: { is_disabled: true }, ...(markup ? { reply_markup: markup } : {}) });
+  let toast = "";
+  const u = st.users[uid];
+  if (!u) {
+    await tgSoft("answerCallbackQuery", { callback_query_id: cq.id, text: "Нажми /start" });
+    return;
+  }
+  const t = now(), td = today(t);
+  if (data.startsWith("day:")) {
+    const sel = data === "day:1" ? 1 : 0;
+    await edit(dayText(st, uid, sel ? addDays(td, 1) : td, td), dayKb(sel));
+  } else if (data === "pick") {
+    await ctx.send(uid, "🔢 <b>Выбери свою очередь</b>\n<i>Её можно узнать на сайте ДТЭК или просто прислать мне адрес.</i>", { markup: queueKb() });
+  } else if (data.startsWith("q:")) {
+    await addSubscription(ctx, uid, data.slice(2));
+  } else if (data === "add") {
+    await ctx.send(uid, HOW_TO);
+  } else if (data.startsWith("del:")) {
+    const key = data.slice(4);
+    const i = u.subs.findIndex((s) => subKey(s) === key);
+    if (i >= 0) {
+      const [gone] = u.subs.splice(i, 1);
+      await ctx.saveUser(uid);
+      toast = `Удалил: ${subLabel(st, gone)}`.slice(0, 190);
+    }
+    await edit(myText(st, uid), myKb(st, uid));
+  } else if (data.startsWith("set:")) {
+    const s = (u.settings ||= {}), p = prefs(u);
+    const what = data.slice(4);
+    if (what === "lead") s.lead = LEADS[(LEADS.indexOf(p.lead) + 1) % LEADS.length];
+    if (what === "morning") s.morning = !p.morning;
+    if (what === "on") s.on = !p.on;
+    if (what === "quiet") s.quiet = !p.quiet;
+    await ctx.saveUser(uid);
+    toast = "Сохранил ✅";
+    await edit(settingsText(u), settingsKb(u));
+  }
+  await tgSoft("answerCallbackQuery", { callback_query_id: cq.id, ...(toast ? { text: toast } : {}) });
+}
+
+// ================================================================ изменения на сайте → уведомления
 
 async function refreshAddresses(ctx: Ctx) {
   const st = ctx.st;
@@ -344,7 +474,7 @@ async function refreshAddresses(ctx: Ctx) {
       a.group = newg; changed = true;
       await ensureGroup(ctx, newg);
       for (const uid of addrUsers(st, aid)) {
-        await ctx.send(uid, `🔀 <b>Очередь изменилась: ${showGroup(old)} → ${showGroup(newg)}</b>\n🏠 ${esc(addrLabel(a))}\n\n${scheduleBlock(st, newg, today())}`);
+        await ctx.send(uid, `🔀 <b>Дом перевели в другую очередь</b>\n🏠 ${esc(addrLabel(a))}\n${showGroup(old)} → <b>${showGroup(newg)}</b>\n\n${scheduleBlock(st, newg, today())}`);
       }
     } else if (newg && newg !== a.group) { a.group = newg; changed = true; }
     const sig = info.subType ? [info.subType, info.start, info.end].join("|") : "";
@@ -353,9 +483,9 @@ async function refreshAddresses(ctx: Ctx) {
       let text = "";
       if (sig && isUnscheduled(info.subType)) {
         const when = [info.start && `с ${info.start}`, info.end && `до ${info.end}`].filter(Boolean).join(" ");
-        text = `⚡ <b>${esc(info.subType)}</b>\n🏠 ${esc(addrLabel(a))}` + (when ? `\n${esc(when)} (ориентировочно)` : "");
+        text = `⚡ <b>Внеплановое отключение</b>\n🏠 ${esc(addrLabel(a))}\n\n${esc(info.subType)}` + (when ? `\n🕒 ${esc(when)} <i>(ориентировочно)</i>` : "");
       } else if (!sig && prev && isUnscheduled(prev.split("|")[0])) {
-        text = `💡 ДТЭК больше не показывает внеплановое отключение.\n🏠 ${esc(addrLabel(a))}`;
+        text = `💡 <b>Внеплановое отключение закончилось</b>\n🏠 ${esc(addrLabel(a))}\n<i>ДТЭК больше не показывает его по адресу.</i>`;
       }
       if (text) for (const uid of addrUsers(st, aid)) await ctx.send(uid, text);
       a.home = sig; changed = true;
@@ -381,8 +511,8 @@ async function refreshSchedules(ctx: Ctx) {
       sched[d] = slots;
       if (old === slots) continue;
       dirty = true;
-      const head = old == null ? (d === addDays(td, 1) ? "📅 <b>График на завтра</b>" : "📅 <b>Новый график</b>") : "🔄 <b>Изменился график</b>";
-      const tail = old == null ? "" : `\n<i>было: ${shortDay(old)}</i>`;
+      const head = old == null ? (d === addDays(td, 1) ? "📬 <b>Вышел график на завтра</b>" : "📬 <b>Новый график</b>") : "🔄 <b>ДТЭК изменил график</b>";
+      const tail = old == null ? "" : `\n<blockquote>было: ${shortDay(old)}</blockquote>`;
       for (const [uid, info] of Object.entries(subscribers(st, g))) {
         await ctx.send(uid, `${head}\n${groupLine(g, info.labels)}\n\n${fmtDay(slots, d, td)}${tail}${updLine}`);
       }
@@ -403,10 +533,10 @@ async function retryPending(ctx: Ctx) {
   }
 }
 
-// ---------------------------------------------------------------- события по времени
+// ================================================================ события по времени
 
 function morningDue(u: User, uid: string, t: number, sent: Record<string, string>): number | null {
-  if (!MORNING_ON || !u.subs?.length) return null;
+  if (!prefs(u).morning || !u.subs?.length) return null;
   const [hh, mm] = MORNING_TIME.split(":").map(Number);
   if (!Number.isFinite(hh)) return null;
   const due = localToMs(today(t), hh, mm || 0);
@@ -426,13 +556,14 @@ function pendingEvents(ctx: Ctx, t: number): Ev[] {
     tl.forEach((iv, idx) => {
       if (iv.k !== "0") return;
       for (const [uid, info] of Object.entries(subs)) {
+        const p = prefs(st.users[uid]);
         const line = groupLine(g, info.labels);
         const kr = `${uid}|${g}|rem|${iv.s}`;
         if (iv.s > info.since && iv.e > t && !st.sent[kr]) {
-          ev.push({ due: iv.s - LEAD_MIN * 60000, kind: "rem", uid, g, key: kr, run: async () => reminderText(line, iv.s, iv.e, now()) });
+          ev.push({ due: iv.s - p.lead * 60000, kind: "rem", uid, g, key: kr, run: async () => reminderText(line, iv.s, iv.e, now()) });
         }
         const ko = `${uid}|${g}|on|${iv.e}`;
-        if (NOTIFY_ON && iv.e > info.since && iv.e >= t - ON_GRACE_MIN * 60000 && iv.e < horizon && !st.sent[ko]) {
+        if (p.on && iv.e > info.since && iv.e >= t - ON_GRACE_MIN * 60000 && iv.e < horizon && !st.sent[ko]) {
           ev.push({ due: iv.e, kind: "on", uid, g, key: ko, run: async () => powerOnText(st, line, iv, tl, idx, info.addrs, now()) });
         }
       }
@@ -452,7 +583,8 @@ async function sendDue(ctx: Ctx, t: number) {
     if (!isDue) continue;
     if (!(await ctx.store.hsetnx("sent", e.key, String(t)))) continue; // уже отправил другой запуск
     ctx.st.sent[e.key] = String(t);
-    const ok = await ctx.send(e.uid, await e.run(), e.kind !== "morning");
+    const quiet = e.kind !== "morning" && prefs(ctx.st.users[e.uid]).quiet;
+    const ok = await ctx.send(e.uid, await e.run(), { quiet });
     if (!ok) { await ctx.store.hdel("sent", e.key); delete ctx.st.sent[e.key]; }
   }
   const cutoff = t - 2 * 86400e3;
@@ -464,7 +596,7 @@ async function sendDue(ctx: Ctx, t: number) {
   if (old.length) await ctx.store.hdel("sent", ...old);
 }
 
-// ---------------------------------------------------------------- точки входа
+// ================================================================ точки входа
 
 /** Периодическая проверка: график ДТЭК, адреса, напоминания, «свет включили», утренняя сводка. */
 export async function tick(opts: { force?: boolean; morningNow?: boolean; store?: Store } = {}) {
@@ -514,12 +646,13 @@ export async function tick(opts: { force?: boolean; morningNow?: boolean; store?
   return { ok: true, ...report };
 }
 
-/** Сообщение из Telegram (вебхук). Если давно не было проверки — заодно проверяет график. */
+/** Обновление из Telegram (вебхук). Если давно не было проверки — заодно проверяет график. */
 export async function handleWebhook(update: any, store: Store = getStore()) {
   const st = await loadState(store);
   const ctx = new Ctx(store, st);
   try {
-    await handleUpdate(ctx, update);
+    if (update?.callback_query) await handleCallback(ctx, update.callback_query);
+    else if (update?.message) await handleMessage(ctx, update.message);
   } finally {
     await ctx.dtek.close();
   }
@@ -538,5 +671,21 @@ export function checkSecret(req: Request): boolean {
 
 /** secret_token для вебхука Telegram (разрешены только A-Z a-z 0-9 _ -) — производный от CRON_SECRET. */
 export const webhookSecret = () => createHash("sha256").update("telegram:" + CRON_SECRET()).digest("hex").slice(0, 48);
+
+export const BOT_COMMANDS = [
+  { command: "today", description: "💡 График на сегодня" },
+  { command: "tomorrow", description: "📅 График на завтра" },
+  { command: "status", description: "📊 Что сейчас со светом" },
+  { command: "weather", description: "🌤 Погода на сегодня" },
+  { command: "my", description: "🏠 Мои адреса" },
+  { command: "settings", description: "⚙️ Настройки уведомлений" },
+  { command: "morning", description: "☀️ Утренняя сводка сейчас" },
+  { command: "stop", description: "Отписаться от всего" },
+];
+export const BOT_DESCRIPTION =
+  "💡 Графики отключений света ДТЭК Одесские электросети.\n\n" +
+  "Пришли адрес — и я буду:\n⏰ предупреждать перед отключением\n💡 писать, когда включат свет\n" +
+  "📬 присылать график на завтра и его изменения\n⚡ сообщать о внеплановых отключениях\n☀️ по утрам — свет и погода на день";
+export const BOT_SHORT_DESCRIPTION = "Графики отключений ДТЭК Одесса: напоминания, «свет включили», погода.";
 
 export { HELP };

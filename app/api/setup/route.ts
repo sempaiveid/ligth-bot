@@ -1,4 +1,4 @@
-import { checkSecret, tick, webhookSecret } from "@/lib/bot";
+import { BOT_COMMANDS, BOT_DESCRIPTION, BOT_SHORT_DESCRIPTION, checkSecret, tick, webhookSecret } from "@/lib/bot";
 import { CRON_SECRET, TELEGRAM_TOKEN } from "@/lib/config";
 import { getStore } from "@/lib/store";
 import { tg } from "@/lib/telegram";
@@ -25,18 +25,10 @@ export async function GET(req: Request) {
   }
   const host = process.env.VERCEL_PROJECT_PRODUCTION_URL || new URL(req.url).host;
   try {
-    await tg("setWebhook", { url: `https://${host}/api/telegram`, secret_token: webhookSecret(), allowed_updates: ["message"] });
-    await tg("setMyCommands", {
-      commands: [
-        { command: "today", description: "Свет: график на сегодня" },
-        { command: "tomorrow", description: "Свет: график на завтра" },
-        { command: "status", description: "Что сейчас со светом" },
-        { command: "weather", description: "Погода на сегодня" },
-        { command: "morning", description: "Утренняя сводка: свет и погода" },
-        { command: "my", description: "Мои адреса и очереди" },
-        { command: "stop", description: "Отписаться от уведомлений" },
-      ],
-    });
+    await tg("setWebhook", { url: `https://${host}/api/telegram`, secret_token: webhookSecret(), allowed_updates: ["message", "callback_query"] });
+    await tg("setMyCommands", { commands: BOT_COMMANDS });
+    await tg("setMyDescription", { description: BOT_DESCRIPTION });
+    await tg("setMyShortDescription", { short_description: BOT_SHORT_DESCRIPTION });
     const me = await tg("getMe");
     lines.push(`✅ Telegram: @${me.username} получает сообщения через https://${host}/api/telegram`);
   } catch (e: any) {

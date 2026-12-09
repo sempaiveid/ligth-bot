@@ -77,16 +77,28 @@ export function relDay(d: string, todayDate: string): string {
   return rel || `${WD[weekday(d)]} ${d.slice(8, 10)}.${d.slice(5, 7)}`;
 }
 
+const cell = (a: string, b: string) =>
+  a === "1" && b === "1" ? "🟩" : a === "0" && b === "0" ? "🟥" : a === "0" || b === "0" ? "🟧" : "🟨";
+
+/** Сутки цветными квадратами: 2 строки по 12 часов. */
+export function bar(slots: string): string {
+  const c: string[] = [];
+  for (let h = 0; h < 24; h++) c.push(cell(slots[2 * h], slots[2 * h + 1]));
+  return `<code>00</code> ${c.slice(0, 12).join("")}\n<code>12</code> ${c.slice(12).join("")}`;
+}
+export const LEGEND = "<i>🟩 свет · 🟥 нет света · 🟧 полчаса · 🟨 возможно</i>";
+
 export function fmtDay(slots: string | null | undefined, d: string, todayDate: string, title = true): string {
-  const lines = title ? [`<b>${dayTitle(d, todayDate)}</b>`] : [];
-  if (!slots) return [...lines, "ДТЭК ещё не опубликовал график"].join("\n");
+  const lines = title ? [`📅 <b>${dayTitle(d, todayDate)}</b>`] : [];
+  if (!slots) return [...lines, "⏳ ДТЭК ещё не опубликовал график"].join("\n");
+  lines.push(bar(slots));
   const ivs = intervals(slots);
   const off = ivs.filter(([, , k]) => k === "0").reduce((a, [s, e]) => a + (e - s), 0) * 30;
   if (!off) lines.push("🟢 Отключений нет");
   for (const [s, e, k] of ivs) {
-    lines.push(k === "0" ? `🔴 ${tIdx(s)}–${tIdx(e)} · ${fmtDur((e - s) * 30)}` : `🟡 ${tIdx(s)}–${tIdx(e)} · возможно`);
+    lines.push(k === "0" ? `🔴 <b>${tIdx(s)}–${tIdx(e)}</b> · ${fmtDur((e - s) * 30)}` : `🟡 ${tIdx(s)}–${tIdx(e)} · возможно`);
   }
-  if (off) lines.push(`Без света: ${fmtDur(off)}`);
+  if (off) lines.push(`⏱ Без света ${fmtDur(off)} из 24 ч`);
   return lines.join("\n");
 }
 
