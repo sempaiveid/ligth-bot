@@ -651,6 +651,7 @@ export async function tick(opts: { force?: boolean; morningNow?: boolean; store?
 
 /** Обновление из Telegram (вебхук). Если давно не было проверки — заодно проверяет график. */
 export async function handleWebhook(update: any, store: Store = getStore()) {
+  const t0 = Date.now();
   const st = await loadState(store);
   const ctx = new Ctx(store, st);
   try {
@@ -659,6 +660,7 @@ export async function handleWebhook(update: any, store: Store = getStore()) {
   } finally {
     await ctx.dtek.close();
   }
+  console.log(`ответ за ${Date.now() - t0} мс`);
   const last = Number(st.meta.last_tick || 0);
   if (now() - last > 20 * 60000) await tick({ store }); // запасной вариант, если расписание Vercel не сработало
   return ctx.log.length;
