@@ -93,8 +93,10 @@ const main = async () => {
   assert.ok(to(m, 111).some((t) => t.includes("подключился(ась): <b>Аня</b>")));
   m = await say(222, "/today");
   assert.ok(to(m, 222)[0].includes("У тебя пока нет адресов"));
+  W.calls.length = 0;
   m = await say(222, "Лиманка, Перлинна, 1а");
   assert.ok(to(m, 222).some((t) => t.includes("Готово")));
+  assert.deepEqual(W.calls, [], "второй адрес на той же улице должен браться из кэша в базе: " + W.calls.join(","));
 
   // 3. Разные адреса
   m = await say(333, "Дерибасовская 5", "Петя");
@@ -140,13 +142,17 @@ const main = async () => {
   HOUSES["с. Лиманка|вул. Перлинна"]["1/А"] = { sub_type_reason: ["GPV5.1"] };
   at(D, 18, 20); m = await tick(); assert.ok(m.some((x) => x.text.includes("больше не показывает")));
 
-  // 9. Сайт ДТЭК лежит → адрес запомнен, потом обработан
+  // 9. Сайт ДТЭК лежит: улица из кэша — сразу готово; новая улица — запомнить и обработать позже
   W.fail = true;
+  W.calls.length = 0;
   at(D, 18, 30); m = await say(1010, "Лиманка, Перлинна, 1Б", "Макс");
-  assert.ok(to(m, 1010).some((t) => t.includes("Адрес запомнил")), to(m, 1010).join("\n"));
+  assert.ok(to(m, 1010).some((t) => t.includes("Перлинна 1/Б → очередь <b>5.1</b>")), to(m, 1010).join("\n"));
+  HOUSES["с. Фонтанка|вул. Степова"] = { "3": { sub_type_reason: ["GPV5.1"] } };
+  m = await say(1011, "Фонтанка, Степова, 3", "Ира");
+  assert.ok(to(m, 1011).some((t) => t.includes("Адрес запомнил")), to(m, 1011).join("\n"));
   W.fail = false;
   at(D, 18, 40); m = await tick();
-  assert.ok(to(m, 1010).some((t) => t.includes("Перлинна 1/Б → очередь <b>5.1</b>")), JSON.stringify(m));
+  assert.ok(to(m, 1011).some((t) => t.includes("Степова 3 → очередь <b>5.1</b>")), JSON.stringify(m));
 
   // 10. /my, /del1, /stop
   m = await say(222, "/my"); assert.ok(to(m, 222)[0].includes("1. Лиманка, Перлинна 1/А — очередь <b>5.1</b>"));
@@ -159,7 +165,7 @@ const main = async () => {
   at(D2, 7, 41); m = await tick({ force: true });
   show("утро", m.filter((x) => x.text.includes("Доброе утро")).slice(0, 1));
   const mor = new Set(m.filter((x) => x.text.includes("Доброе утро")).map((x) => x.uid));
-  assert.deepEqual([...mor].sort(), ["1010", "111", "222", "444"]);
+  assert.deepEqual([...mor].sort(), ["1010", "1011", "111", "222", "444"]);
   at(D2, 8, 0); m = await tick(); assert.equal(m.filter((x) => x.text.includes("Доброе утро")).length, 0);
 
   // 12. Ночное «свет включили» без звука (отключение 21:00–24:00)

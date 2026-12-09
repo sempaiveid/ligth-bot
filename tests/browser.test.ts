@@ -46,6 +46,17 @@ srv.listen(0, async () => {
       const res = await resolveText(d, "Лиманка", "Перлинна", "1а");
       assert.deepEqual(res, { city: "с. Лиманка", street: "вул. Перлинна", house: "1/А" });
       console.log(`${mode}: ок за ${((Date.now() - t0) / 1000).toFixed(1)} с`, seen);
+      // кэш сессии: второй клиент с той же базой делает запрос без браузера
+      const { MemoryStore } = await import("../lib/store");
+      const store = new MemoryStore();
+      const d1 = new Dtek(store); await d1.ready(); await d1.streets(); await d1.close();
+      seen.length = 0;
+      const t1 = Date.now();
+      const d2 = new Dtek(store);
+      const st = await d2.streets(true);
+      assert.ok(st["с. Лиманка"] && d2.name === "сайт ДТЭК (сессия)", d2.name);
+      console.log(`  сессия из базы: ${Date.now() - t1} мс без браузера`, seen);
+      await d2.close();
     } catch (e: any) {
       console.log(`${mode}: ОШИБКА`, e?.message || e);
     } finally {

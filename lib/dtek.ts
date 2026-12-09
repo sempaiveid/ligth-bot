@@ -1,4 +1,5 @@
 import { BASE, UA } from "./config";
+import type { Store } from "./store";
 
 export class SourceError extends Error {}
 
@@ -73,6 +74,12 @@ const JS_AJAX = `async ([url, body, token]) => {
 }`;
 
 type Fields = [string, string][];
+type Cached<T> = { at: number; data: T };
+
+const STREETS_TTL = 3 * 86400e3;   // справочник улиц меняется редко
+const HOUSES_TTL = 12 * 3600e3;    // дома и очереди на улице
+const SESSION_TTL = 20 * 60e3;     // куки браузерной сессии для запросов без браузера
+let memStreets: Cached<Record<string, string[]>> | null = null; // живёт, пока функция «тёплая»
 
 /** Сайт ДТЭК: сначала обычный запрос, если не пускают — headless Chromium. Страница грузится один раз. */
 export class Dtek {
@@ -87,6 +94,25 @@ export class Dtek {
   private page: any = null;
   private streetsCache: Record<string, string[]> | null = null;
   private housesCache = new Map<string, Record<string, any>>();
+  private triedSession = false;
+  private freshHouses = new Set<string>();
+
+  /** store — для кэша справочника улиц, домов и сессии в базе. */
+  constructor(private store?: Store) {}
+
+  private async getCached<T>(field: string, ttl: number): Promise<T | null> {
+    if (!this.store) return null;
+    try {
+      const raw = await this.store.hget("dtek", field);
+      if (!raw) return null;
+      const c = JSON.parse(raw) as Cached<T>;
+      return Date.now() - c.at < ttl ? c.data : null;
+    } catch { return null; }
+  }
+  private async putCached(field: string, data: any) {
+    if (!this.store) return;
+    try { await this.store.hset("dtek", { [field]: JSON.stringify({ at: Date.now(), data }) }); } catch (e) { console.log("кэш ДТЭК:", String(e)); }
+  }
 
   async ready(): Promise<boolean> {
     if (!this.tried) {
@@ -153,24 +179,43 @@ export class Dtek {
       "(document.querySelector('meta[name=\"csrf-token\"]') || {}).content || ''"));
     this.mode = "browser";
     this.name = "сайт ДТЭК (браузер)";
+    try {
+      const cookies = (await this.page.cookies()).map((c: any) => `${c.name}=${c.value}`).join("; ");
+      await this.putCached("session", { cookies, csrf: this.csrf });
+    } catch { /* без кэша сессии */ }
+  }
+
+  private async httpAjax(body: string, csrf: string, cookies: string): Promise<any> {
+    const r = await fetch(BASE + "/ua/ajax", {
+      method: "POST", body, signal: AbortSignal.timeout(20000),
+      headers: {
+        "User-Agent": UA, "X-CSRF-Token": csrf, "X-Requested-With": "XMLHttpRequest",
+        "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+        Referer: BASE + "/ua/shutdowns", Origin: BASE, Cookie: cookies,
+      },
+    });
+    return parseAjax(await r.text());
   }
 
   async ajax(fields: Fields): Promise<any> {
-    if (!(await this.ready())) throw new SourceError(this.err || "сайт ДТЭК недоступен");
     const body = new URLSearchParams(fields).toString();
+    if (!this.mode && !this.triedSession) { // браузер ещё не открывали — пробуем куки прошлой сессии
+      this.triedSession = true;
+      const sess = await this.getCached<{ cookies: string; csrf: string }>("session", SESSION_TTL);
+      if (sess) {
+        try {
+          const res = await this.httpAjax(body, sess.csrf, sess.cookies);
+          this.csrf = sess.csrf; this.cookies = sess.cookies; this.mode = "http"; this.name = "сайт ДТЭК (сессия)";
+          return res;
+        } catch { /* сессия протухла — откроем браузер */ }
+      }
+    }
+    if (!this.mode && !(await this.ready())) throw new SourceError(this.err || "сайт ДТЭК недоступен");
     if (this.mode === "http") {
       try {
-        const r = await fetch(BASE + "/ua/ajax", {
-          method: "POST", body, signal: AbortSignal.timeout(25000),
-          headers: {
-            "User-Agent": UA, "X-CSRF-Token": this.csrf, "X-Requested-With": "XMLHttpRequest",
-            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-            Referer: BASE + "/ua/shutdowns", Origin: BASE, Cookie: this.cookies,
-          },
-        });
-        return parseAjax(await r.text());
+        return await this.httpAjax(body, this.csrf, this.cookies);
       } catch (e) {
-        await this.openBrowser(); // страница отдалась, а ajax — нет: пробуем браузером
+        await this.openBrowser(); // запросы без браузера не прошли — открываем браузер
       }
     }
     let txt: string;
@@ -182,21 +227,44 @@ export class Dtek {
     return parseAjax(txt);
   }
 
-  async streets(): Promise<Record<string, string[]>> {
-    if (!this.streetsCache) {
+  async streets(force = false): Promise<Record<string, string[]>> {
+    if (!this.streetsCache && !force) {
+      if (memStreets && Date.now() - memStreets.at < STREETS_TTL) this.streetsCache = memStreets.data;
+      else {
+        const c = await this.getCached<Record<string, string[]>>("streets", STREETS_TTL);
+        if (c) { this.streetsCache = c; memStreets = { at: Date.now(), data: c }; }
+      }
+    }
+    if (!this.streetsCache || force) {
       const st = (await this.ajax([["method", "getStreets"]])).streets;
       if (!st || typeof st !== "object") throw new SourceError("getStreets: пустой список");
       this.streetsCache = {};
       for (const [c, v] of Object.entries(st)) {
         this.streetsCache[c] = (Array.isArray(v) ? v : Object.values(v || {})).filter((x) => typeof x === "string") as string[];
       }
+      memStreets = { at: Date.now(), data: this.streetsCache };
+      await this.putCached("streets", this.streetsCache);
     }
-    return this.streetsCache;
+    return this.streetsCache!;
   }
 
-  async houses(city: string, street: string): Promise<Record<string, any>> {
+  /** Сколько лет кэшу справочника улиц (мс) или Infinity. */
+  async streetsAge(): Promise<number> {
+    if (!this.store) return Infinity;
+    try {
+      const raw = await this.store.hget("dtek", "streets");
+      return raw ? Date.now() - JSON.parse(raw).at : Infinity;
+    } catch { return Infinity; }
+  }
+
+  /** fresh — обязательно с сайта (для текущих отключений по адресу); иначе можно из кэша в базе. */
+  async houses(city: string, street: string, fresh = false): Promise<Record<string, any>> {
     const key = `${city}|${street}`;
-    if (!this.housesCache.has(key)) {
+    if (!this.housesCache.has(key) && !fresh) {
+      const c = await this.getCached<Record<string, any>>(`houses:${key}`, HOUSES_TTL);
+      if (c) this.housesCache.set(key, c);
+    }
+    if (!this.housesCache.has(key) || (fresh && !this.freshHouses.has(key))) {
       const data = (await this.ajax([
         ["method", "getHomeNum"],
         ["data[0][name]", "city"], ["data[0][value]", city],
@@ -207,6 +275,8 @@ export class Dtek {
       const out: Record<string, any> = {};
       for (const [k, v] of Object.entries(data)) if (k !== "-" && v && typeof v === "object") out[k] = v;
       this.housesCache.set(key, out);
+      this.freshHouses.add(key);
+      await this.putCached(`houses:${key}`, out);
     }
     return this.housesCache.get(key)!;
   }

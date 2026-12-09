@@ -12,6 +12,7 @@
     "node": "22.x"
   },
   "dependencies": {
+    "@neondatabase/serverless": "^1.2.2",
     "@sparticuz/chromium": "158.0.1",
     "@upstash/redis": "^1.41.1",
     "next": "16.5.1",

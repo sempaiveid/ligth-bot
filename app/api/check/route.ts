@@ -1,27 +1,48 @@
 import { checkSecret } from "@/lib/bot";
 import { Dtek } from "@/lib/dtek";
 import { factDays } from "@/lib/schedule";
+import { dbRegion, NeonHttpStore, PgStore, getStore, type Store } from "@/lib/store";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const maxDuration = 120;
 
-// Диагностика: /api/check?key=CRON_SECRET — пускает ли сайт ДТЭК этот сервер (без базы и Telegram).
+async function bench(store: Store) {
+  const keys = ["users", "addrs", "gsched", "meta", "sent", "pending"];
+  const t: number[] = [];
+  for (let i = 0; i < 3; i++) {
+    const t0 = Date.now();
+    await store.hgetallMany(keys);
+    t.push(Date.now() - t0);
+  }
+  const t0 = Date.now();
+  await store.hset("bench", { x: String(Date.now()) });
+  await store.hdel("bench", "x");
+  return { kind: store.kind, loadMs: t, writeMs: Date.now() - t0 };
+}
+
+// Диагностика: /api/check?key=CRON_SECRET[&db][&dtek] — скорость базы и доступ к сайту ДТЭК.
 export async function GET(req: Request) {
   if (!checkSecret(req)) return Response.json({ ok: false, error: "нужен ключ" }, { status: 401 });
-  const t0 = Date.now();
-  const d = new Dtek();
-  try {
-    const ok = await d.ready();
-    let streets = 0;
-    if (ok) {
-      try { streets = Object.keys(await d.streets()).length; } catch (e: any) { streets = -1; }
+  const q = new URL(req.url).searchParams;
+  const out: Record<string, any> = { region: process.env.VERCEL_REGION || null, dbRegion: dbRegion() };
+  if (q.has("db")) {
+    const url = process.env.POSTGRES_URL || process.env.DATABASE_URL || "";
+    out.db = [];
+    for (const s of [new PgStore(url), ...(/neon\.tech/.test(url) ? [new NeonHttpStore(url)] : [])]) {
+      try { out.db.push(await bench(s)); } catch (e: any) { out.db.push({ kind: s.kind, error: String(e?.message || e) }); }
     }
-    return Response.json({
-      ok, source: d.name, error: d.err || null, days: ok ? Object.keys(factDays(d.fact)) : [],
-      update: d.fact?.update ?? null, settlements: streets, ms: Date.now() - t0, region: process.env.VERCEL_REGION || null,
-    });
-  } finally {
-    await d.close();
+    out.active = getStore().kind;
   }
+  if (q.has("dtek") || !q.has("db")) {
+    const t0 = Date.now();
+    const d = new Dtek(q.has("cache") ? getStore() : undefined);
+    try {
+      const ok = await d.ready();
+      out.dtek = { ok, source: d.name, error: d.err || null, days: ok ? Object.keys(factDays(d.fact)) : [], ms: Date.now() - t0 };
+    } finally {
+      await d.close();
+    }
+  }
+  return Response.json(out);
 }

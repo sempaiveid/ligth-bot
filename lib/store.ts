@@ -2,11 +2,14 @@
 // Upstash Redis (KV_REST_API_URL + KV_REST_API_TOKEN) или память (для тестов).
 // Данные — в нескольких «хешах» (ключ → поле → значение), чтобы вебхук и tick не затирали друг друга.
 import { Redis } from "@upstash/redis";
+import { neon } from "@neondatabase/serverless";
 import postgres from "postgres";
 
 export interface Store {
   kind: string;
   hgetall(key: string): Promise<Record<string, string>>;
+  /** Несколько хешей за один запрос. */
+  hgetallMany(keys: string[]): Promise<Record<string, Record<string, string>>>;
   hget(key: string, field: string): Promise<string | null>;
   hset(key: string, values: Record<string, string>): Promise<void>;
   hsetnx(key: string, field: string, value: string): Promise<boolean>;
@@ -25,6 +28,12 @@ class UpstashStore implements Store {
   }
   async hgetall(key: string) {
     return ((await this.r.hgetall(P + key)) as Record<string, string>) || {};
+  }
+  async hgetallMany(keys: string[]) {
+    const p = this.r.pipeline();
+    keys.forEach((k) => p.hgetall(P + k));
+    const res = (await p.exec()) as any[];
+    return Object.fromEntries(keys.map((k, i) => [k, (res[i] as Record<string, string>) || {}]));
   }
   async hget(key: string, field: string) {
     return ((await this.r.hget(P + key, field)) as string | null) ?? null;
@@ -55,6 +64,7 @@ export class MemoryStore implements Store {
     return this.data.get(key)!;
   }
   async hgetall(key: string) { return Object.fromEntries(this.h(key)); }
+  async hgetallMany(keys: string[]) { return Object.fromEntries(keys.map((k) => [k, Object.fromEntries(this.h(k))])); }
   async hget(key: string, field: string) { return this.h(key).get(field) ?? null; }
   async hset(key: string, values: Record<string, string>) { for (const [k, v] of Object.entries(values)) this.h(key).set(k, v); }
   async hsetnx(key: string, field: string, value: string) {
@@ -67,58 +77,83 @@ export class MemoryStore implements Store {
   async unlock(key: string) { this.locks.delete(key); }
 }
 
-export class PgStore implements Store {
-  kind = "Postgres";
-  private sql: postgres.Sql;
-  private ready: Promise<void> | null = null;
-  constructor(url: string) {
-    const local = /@(localhost|127\.0\.0\.1)[:/]/.test(url);
-    this.sql = postgres(url, { ssl: local ? false : "require", max: 1, idle_timeout: 20, prepare: false, onnotice: () => {} });
-  }
-  private init() {
-    this.ready ||= (async () => {
-      await this.sql`create table if not exists svet_kv (k text not null, f text not null, v text not null, primary key (k, f))`;
-      await this.sql`create table if not exists svet_lock (k text primary key, until timestamptz not null)`;
-    })();
-    return this.ready;
+/** Общая SQL-логика: таблицы svet_kv (k, f, v) и svet_lock. Создаются при первой ошибке «нет таблицы». */
+abstract class SqlStore implements Store {
+  abstract kind: string;
+  protected abstract q(text: string, params?: any[]): Promise<any[]>;
+  private async run(text: string, params: any[] = []): Promise<any[]> {
+    try {
+      return await this.q(text, params);
+    } catch (e: any) {
+      if (e?.code !== "42P01" && !/relation .* does not exist/i.test(String(e?.message))) throw e;
+      await this.q("create table if not exists svet_kv (k text not null, f text not null, v text not null, primary key (k, f))");
+      await this.q("create table if not exists svet_lock (k text primary key, until timestamptz not null)");
+      return this.q(text, params);
+    }
   }
   async hgetall(key: string) {
-    await this.init();
-    const rows = await this.sql`select f, v from svet_kv where k = ${key}`;
+    const rows = await this.run("select f, v from svet_kv where k = $1", [key]);
     return Object.fromEntries(rows.map((r: any) => [r.f, r.v]));
   }
+  async hgetallMany(keys: string[]) {
+    const out: Record<string, Record<string, string>> = Object.fromEntries(keys.map((k) => [k, {}]));
+    const rows = await this.run("select k, f, v from svet_kv where k = any($1::text[])", [keys]);
+    for (const r of rows as any[]) out[r.k][r.f] = r.v;
+    return out;
+  }
   async hget(key: string, field: string) {
-    await this.init();
-    const rows = await this.sql`select v from svet_kv where k = ${key} and f = ${field}`;
+    const rows = await this.run("select v from svet_kv where k = $1 and f = $2", [key, field]);
     return rows.length ? (rows[0] as any).v : null;
   }
   async hset(key: string, values: Record<string, string>) {
-    const rows = Object.entries(values).map(([f, v]) => ({ k: key, f, v }));
-    if (!rows.length) return;
-    await this.init();
-    await this.sql`insert into svet_kv ${this.sql(rows, "k", "f", "v")} on conflict (k, f) do update set v = excluded.v`;
+    const entries = Object.entries(values);
+    if (!entries.length) return;
+    const params: string[] = [];
+    const tuples = entries.map(([f, v], i) => { params.push(key, f, v); return `($${3 * i + 1}, $${3 * i + 2}, $${3 * i + 3})`; });
+    await this.run(`insert into svet_kv (k, f, v) values ${tuples.join(", ")} on conflict (k, f) do update set v = excluded.v`, params);
   }
   async hsetnx(key: string, field: string, value: string) {
-    await this.init();
-    const rows = await this.sql`insert into svet_kv (k, f, v) values (${key}, ${field}, ${value}) on conflict do nothing returning 1`;
+    const rows = await this.run("insert into svet_kv (k, f, v) values ($1, $2, $3) on conflict do nothing returning 1", [key, field, value]);
     return rows.length > 0;
   }
   async hdel(key: string, ...fields: string[]) {
-    if (!fields.length) return;
-    await this.init();
-    await this.sql`delete from svet_kv where k = ${key} and f = any(${fields})`;
+    if (fields.length) await this.run("delete from svet_kv where k = $1 and f = any($2::text[])", [key, fields]);
   }
   async lock(key: string, seconds: number) {
-    await this.init();
-    const rows = await this.sql`
-      insert into svet_lock (k, until) values (${key}, now() + make_interval(secs => ${seconds}))
-      on conflict (k) do update set until = excluded.until where svet_lock.until < now()
-      returning k`;
+    const rows = await this.run(
+      `insert into svet_lock (k, until) values ($1, now() + make_interval(secs => $2::float8))
+       on conflict (k) do update set until = excluded.until where svet_lock.until < now() returning k`, [key, seconds]);
     return rows.length > 0;
   }
   async unlock(key: string) {
-    await this.init();
-    await this.sql`delete from svet_lock where k = ${key}`;
+    await this.run("delete from svet_lock where k = $1", [key]);
+  }
+}
+
+/** Postgres по TCP (postgres.js) — любой Postgres. */
+export class PgStore extends SqlStore {
+  kind = "Postgres";
+  private sql: postgres.Sql;
+  constructor(url: string) {
+    super();
+    const local = /@(localhost|127\.0\.0\.1)[:/]/.test(url);
+    this.sql = postgres(url, { ssl: local ? false : "require", max: 1, idle_timeout: 240, prepare: false, onnotice: () => {} });
+  }
+  protected q(text: string, params: any[] = []) {
+    return this.sql.unsafe(text, params) as unknown as Promise<any[]>;
+  }
+}
+
+/** Neon по HTTP: каждый запрос — один HTTPS-вызов, без установки соединения. Быстрее в serverless. */
+export class NeonHttpStore extends SqlStore {
+  kind = "Postgres (Neon, HTTP)";
+  private sql: ReturnType<typeof neon>;
+  constructor(url: string) {
+    super();
+    this.sql = neon(url);
+  }
+  protected async q(text: string, params: any[] = []) {
+    return (await this.sql.query(text, params)) as any[];
   }
 }
 
@@ -128,9 +163,16 @@ export function getStore(): Store {
   const pg = process.env.POSTGRES_URL || process.env.DATABASE_URL;
   const url = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
   const token = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
-  if (pg) cached = new PgStore(pg);
+  if (pg) cached = /neon\.tech/.test(pg) && process.env.DB_DRIVER === "neon-http" ? new NeonHttpStore(pg) : new PgStore(pg);
   else if (url && token) cached = new UpstashStore(url, token);
   else throw new Error("Нет базы: подключи в Vercel → Storage базу Neon (Postgres) или Upstash (Redis) к этому проекту и сделай Redeploy");
   return cached;
 }
 export const setStore = (s: Store | null) => { cached = s; };
+
+/** Регион базы по адресу (без секретов) — для диагностики. */
+export function dbRegion(): string | null {
+  const pg = process.env.POSTGRES_URL || process.env.DATABASE_URL || "";
+  const m = pg.match(/@[^/:]*?\.([a-z]{2}-[a-z]+-\d)\.aws\.neon\.tech/);
+  return m ? m[1] : null;
+}

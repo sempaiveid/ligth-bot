@@ -34,8 +34,8 @@ const parseAll = <T>(h: Record<string, string>): Record<string, T> => {
 };
 
 async function loadState(store: Store): Promise<State> {
-  const [users, addrs, gsched, meta, sent, pending] = await Promise.all(
-    ["users", "addrs", "gsched", "meta", "sent", "pending"].map((k) => store.hgetall(k)));
+  const all = await store.hgetallMany(["users", "addrs", "gsched", "meta", "sent", "pending"]);
+  const { users, addrs, gsched, meta, sent, pending } = all;
   return {
     users: parseAll<User>(users), addrs: parseAll<Addr>(addrs), gsched: parseAll<Sched>(gsched),
     meta: meta || {}, sent: sent || {}, pending: parseAll<string[]>(pending),
@@ -44,10 +44,11 @@ async function loadState(store: Store): Promise<State> {
 
 class Ctx {
   prompted = new Set<string>();
-  dtek = new Dtek();
+  dtek: Dtek;
   log: [string, string][] = [];
   send: Sender;
   constructor(public store: Store, public st: State) {
+    this.dtek = new Dtek(store);
     this.send = makeSender(async (uid) => {
       delete this.st.users[uid];
       await this.store.hdel("users", uid);
@@ -302,8 +303,7 @@ async function addSubscription(ctx: Ctx, uid: string, text: string, fromPending 
   if (!fromPending) await ctx.send(uid, "🔎 Ищу адрес в базе ДТЭК…");
   let res: Resolved, info;
   try {
-    if (!(await ctx.dtek.ready())) throw new SourceError(ctx.dtek.err || "сайт ДТЭК недоступен");
-    res = await resolveText(ctx.dtek, p.city, p.street, p.house);
+    res = await resolveText(ctx.dtek, p.city, p.street, p.house); // справочник и дома — из кэша в базе, если есть
     info = houseInfo((await ctx.dtek.houses(res.city, res.street))[res.house]);
   } catch (e: any) {
     if (e instanceof AddressError) return void (await ctx.send(uid, `🤔 ${esc(e.message)}\n\n${HOW_TO}`, { markup: startKb() }));
@@ -460,7 +460,7 @@ async function refreshAddresses(ctx: Ctx) {
     if (!a) continue;
     let rec: any;
     try {
-      rec = (await ctx.dtek.houses(a.city, a.street))[a.house];
+      rec = (await ctx.dtek.houses(a.city, a.street, true))[a.house];
     } catch (e: any) {
       console.log("дома:", String(e?.message || e).slice(0, 200));
       return;
@@ -619,6 +619,9 @@ export async function tick(opts: { force?: boolean; morningNow?: boolean; store?
         await store.hset("meta", meta);
         await refreshAddresses(ctx);
         await refreshSchedules(ctx);
+        if ((await ctx.dtek.streetsAge()) > 86400e3) {
+          try { await ctx.dtek.streets(true); } catch (e: any) { console.log("справочник улиц:", String(e?.message || e)); }
+        }
         await retryPending(ctx);
         report.source = ctx.dtek.name;
       } else {
