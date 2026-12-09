@@ -44,9 +44,10 @@ globalThis.fetch = (async (input: any, init: any = {}) => {
 
 const main = async () => {
   const { setNow, localToMs } = await import("../lib/time");
-  const { MemoryStore } = await import("../lib/store");
+  const { MemoryStore, PgStore } = await import("../lib/store");
   const bot = await import("../lib/bot");
-  const store = new MemoryStore();
+  const store = process.env.TEST_PG_URL ? new PgStore(process.env.TEST_PG_URL) : new MemoryStore();
+  console.log("хранилище:", store.kind);
   // браузерный путь проверяется отдельно; здесь — запрет на браузер, чтобы падение HTTP было видно
   process.env.CHROME_PATH = "/nonexistent";
 

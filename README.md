@@ -18,15 +18,15 @@
   - `/api/telegram` — вебхук: Telegram присылает сообщения, бот отвечает сразу.
   - `/api/tick` — раз в 15 минут его вызывает Vercel Schedules (`vercel.json`). Бот обновляет график ДТЭК и рассылает напоминания, «свет включили» и утреннюю сводку. Vercel запускает такие задачи с разбросом до 15 минут, поэтому напоминания бот шлёт с запасом (примерно за 1–1,5 часа), а «свет включили» может прийти с опозданием до получаса.
   - `/api/setup?key=…` — один раз подключает бота к Telegram и проверяет базу и доступ к сайту ДТЭК.
-- **База — Upstash Redis** (бесплатно, подключается в Vercel → Storage).
+- **База — Postgres (Neon)** или Upstash Redis — бесплатно, подключается в Vercel → Storage. Бот сам определяет, какая база подключена (`POSTGRES_URL`/`DATABASE_URL` или `KV_REST_API_URL`).
 - **Сайт ДТЭК** не пускает обычные запросы с серверов, поэтому бот открывает его в headless Chromium (`@sparticuz/chromium` + `puppeteer-core`).
 
-Код: `app/api/*` — точки входа, `lib/bot.ts` — логика, `lib/dtek.ts` — сайт ДТЭК, `lib/address.ts` — поиск адреса, `lib/schedule.ts` — график, `lib/weather.ts` — погода, `lib/store.ts` — база.
+Код: `app/api/*` — точки входа, `lib/bot.ts` — логика, `lib/dtek.ts` — сайт ДТЭК, `lib/address.ts` — поиск адреса, `lib/schedule.ts` — график, `lib/weather.ts` — погода, `lib/store.ts` — база (Postgres / Redis).
 
 ## Установка (с телефона, ~5 минут)
 
 1. **Vercel:** зайти на vercel.com через «Continue with GitHub» (тариф Hobby), нажать **Add New → Project**, выбрать репозиторий **ligth-bot** → **Deploy**.
-2. **База:** в проекте **Storage → Create Database → Upstash (Redis)**, бесплатный план → **Connect** к проекту.
+2. **База:** в проекте **Storage → Create Database → Neon (Postgres)** (или Upstash Redis), бесплатный план → **Connect** к проекту.
 3. **Переменные:** **Settings → Environment Variables**:
    - `TELEGRAM_BOT_TOKEN` — токен от @BotFather;
    - `CRON_SECRET` — любой длинный пароль, например `svet-2026-какие-то-буквы`.

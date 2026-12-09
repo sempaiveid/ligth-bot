@@ -17,8 +17,9 @@ export async function GET(req: Request) {
   if (!CRON_SECRET()) return text("❌ Нет переменной CRON_SECRET (любой длинный пароль), потом Redeploy.", 500);
   if (!checkSecret(req)) return text("❌ Открой эту страницу так: /api/setup?key=ТВОЙ_CRON_SECRET", 401);
   try {
-    await getStore().hset("meta", { setup_at: String(Date.now()) });
-    lines.push("✅ База Upstash Redis подключена");
+    const store = getStore();
+    await store.hset("meta", { setup_at: String(Date.now()) });
+    lines.push(`✅ База подключена (${store.kind})`);
   } catch (e: any) {
     return text("❌ База: " + (e?.message || e), 500);
   }
