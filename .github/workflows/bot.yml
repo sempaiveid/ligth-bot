@@ -46,7 +46,7 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          ADDRESSES: ${{ secrets.ADDRESSES }}
+          ADDRESSES: ${{ secrets.ADDRESSES }}      # только для переноса старых настроек
           LEAD_MINUTES: ${{ vars.LEAD_MINUTES || '60' }}
           MIRROR_URL: ${{ vars.MIRROR_URL }}
           MORNING_TIME: ${{ vars.MORNING_TIME || '08:00' }}

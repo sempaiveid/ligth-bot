@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Свет-бот: следит за графиком отключений ДТЭК Одесские электросети (dtek-oem.com.ua)
-и присылает уведомления в Telegram.
+Свет-бот: графики отключений ДТЭК Одесские электросети (dtek-oem.com.ua) → Telegram.
+
+Любой, кто напишет боту, присылает свой адрес («Лиманка, Перлинна, 1а», город можно
+не писать, если это Одесса) или номер очереди («5.1») и получает уведомления:
+за час до отключения, «свет включили», изменения графика, график на завтра,
+внеплановые отключения по адресу и утреннюю сводку — свет и погода на день.
 
   python bot.py            одна проверка (так его запускает GitHub Actions)
   python bot.py --loop     работать постоянно (свой компьютер / сервер)
   python bot.py --dry-run  ничего не отправлять, печатать сообщения в консоль
 
-Настройки задаются переменными окружения, см. README.md.
-Зависимостей нет (только стандартная библиотека Python 3.9+). Если сайт ДТЭК
-не отдаёт данные обычному запросу, бот сам поставит Playwright и откроет сайт
-в headless-браузере.
+Зависимостей нет (стандартная библиотека Python 3.9+). Если сайт ДТЭК не отдаёт
+данные обычному запросу, бот сам поставит Playwright и откроет сайт в headless-браузере.
 """
 from __future__ import annotations
 
@@ -43,16 +45,20 @@ def env(name: str, default: str = "") -> str:
 
 
 BASE = env("DTEK_BASE", "https://www.dtek-oem.com.ua").rstrip("/")
+DEFAULT_CITY = env("DEFAULT_CITY", "Одеса")
 LEAD_MIN = int(env("LEAD_MINUTES", "60"))
-SLEEP_WINDOW = int(env("SLEEP_WINDOW", "0"))
+SLEEP_WINDOW = int(env("SLEEP_WINDOW", "0"))      # сколько секунд запуск может ждать событий
+LINGER = int(env("LINGER_SECONDS", "240"))         # после сообщения пользователя — ждать ещё N сек
 FAIL_ALERT_AFTER = int(env("FAIL_ALERT_AFTER", "6"))
 STATE_FILE = env("STATE_FILE", "state/state.json")
 MIRROR_URL = env("MIRROR_URL", "")
-MORNING_TIME = env("MORNING_TIME", "08:00")  # «off» — выключить утреннюю сводку
-RESOLVE_RETRY_HOURS = 6
-RESOLVER_VERSION = 2  # при изменении логики поиска адреса — сразу пробуем заново
+MORNING_TIME = env("MORNING_TIME", "08:00")        # «off» — выключить утреннюю сводку
+NOTIFY_ON = env("NOTIFY_POWER_ON", "1").lower() not in ("0", "off", "no", "false", "нет")
+MAX_SUBS = 5
+ON_GRACE = dt.timedelta(minutes=60)
 UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+OFF_WORDS = ("off", "no", "нет", "0", "false")
 
 DRY_RUN = False
 NOW_OVERRIDE: dt.datetime | None = None  # для тестов
@@ -63,7 +69,7 @@ def now() -> dt.datetime:
 
 
 def log(*a) -> None:
-    # В логи (они публичны в открытом репозитории) адреса не пишем.
+    # Логи в открытом репозитории публичны: адреса и имена туда не пишем.
     print(*a, file=sys.stderr, flush=True)
 
 
@@ -76,12 +82,12 @@ class Blocked(SourceError):
 
 
 class AddressError(Exception):
-    """Адрес не найден в базе ДТЭК."""
+    """Адрес не найден в базе ДТЭК (текст — для пользователя)."""
 
 
-# --------------------------------------------------------------------------
-# Разбор страницы ДТЭК
-# --------------------------------------------------------------------------
+# ==========================================================================
+# Сайт ДТЭК
+# ==========================================================================
 
 def extract_js_object(page: str, name: str):
     """Достаёт JSON из `DisconSchedule.<name> = {...}` во встроенном скрипте."""
@@ -105,8 +111,7 @@ def extract_js_object(page: str, name: str):
 
 
 def find_csrf(page: str) -> str:
-    for rx in (r'name="csrf-token"\s+content="([^"]*)"',
-               r'content="([^"]*)"\s+name="csrf-token"'):
+    for rx in (r'name="csrf-token"\s+content="([^"]*)"', r'content="([^"]*)"\s+name="csrf-token"'):
         m = re.search(rx, page)
         if m:
             return m.group(1)
@@ -131,14 +136,8 @@ def check_fact(fact, page: str = ""):
     raise Blocked("на странице нет DisconSchedule.fact" + hint)
 
 
-# --------------------------------------------------------------------------
-# Источники данных
-# --------------------------------------------------------------------------
-
-AJAX_HEADERS = {
-    "X-Requested-With": "XMLHttpRequest",
-    "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-}
+AJAX_HEADERS = {"X-Requested-With": "XMLHttpRequest",
+                "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"}
 
 
 class HttpSource:
@@ -151,14 +150,12 @@ class HttpSource:
         self.csrf = ""
 
     def _req(self, url: str, fields=None, headers=None) -> str:
-        h = {"User-Agent": UA,
-             "Accept": "text/html,application/json;q=0.9,*/*;q=0.8",
+        h = {"User-Agent": UA, "Accept": "text/html,application/json;q=0.9,*/*;q=0.8",
              "Accept-Language": "uk-UA,uk;q=0.9,en;q=0.8"}
         h.update(headers or {})
         body = urllib.parse.urlencode(fields).encode() if fields is not None else None
-        req = urllib.request.Request(url, data=body, headers=h)
         try:
-            with self.opener.open(req, timeout=30) as r:
+            with self.opener.open(urllib.request.Request(url, data=body, headers=h), timeout=30) as r:
                 return r.read().decode("utf-8", "replace")
         except (urllib.error.URLError, TimeoutError, OSError) as e:
             raise SourceError(f"{type(e).__name__}: {e}")
@@ -170,8 +167,7 @@ class HttpSource:
         return fact
 
     def ajax(self, fields) -> dict:
-        h = dict(AJAX_HEADERS, **{"X-CSRF-Token": self.csrf,
-                                  "Referer": BASE + "/ua/shutdowns", "Origin": BASE})
+        h = dict(AJAX_HEADERS, **{"X-CSRF-Token": self.csrf, "Referer": BASE + "/ua/shutdowns", "Origin": BASE})
         return parse_ajax(self._req(BASE + "/ua/ajax", fields, h))
 
     def close(self):
@@ -213,8 +209,7 @@ class BrowserSource:
         ensure_playwright()
         from playwright.sync_api import sync_playwright
         self.pw = sync_playwright().start()
-        self.browser = self.pw.chromium.launch(
-            headless=True, args=["--disable-blink-features=AutomationControlled"])
+        self.browser = self.pw.chromium.launch(headless=True, args=["--disable-blink-features=AutomationControlled"])
         ctx = self.browser.new_context(user_agent=UA, locale="uk-UA", timezone_id="Europe/Kyiv")
         self.page = ctx.new_page()
         self.page.goto(BASE + "/ua/shutdowns", wait_until="domcontentloaded", timeout=90_000)
@@ -222,10 +217,8 @@ class BrowserSource:
         for _ in range(30):  # ждём, пока пройдёт проверка «вы не бот»
             try:
                 page = self.page.content()
-                fact = extract_js_object(page, "fact")
-                if not fact:
-                    fact = self.page.evaluate(
-                        "() => (typeof DisconSchedule !== 'undefined' && DisconSchedule.fact) || null")
+                fact = extract_js_object(page, "fact") or self.page.evaluate(
+                    "() => (typeof DisconSchedule !== 'undefined' && DisconSchedule.fact) || null")
             except Exception:
                 fact = None
             if isinstance(fact, dict) and fact.get("data"):
@@ -255,13 +248,83 @@ def fetch_mirror() -> dict:
     req = urllib.request.Request(MIRROR_URL, headers={"User-Agent": UA})
     with urllib.request.urlopen(req, timeout=30) as r:
         obj = json.loads(r.read().decode("utf-8"))
-    fact = obj.get("fact") if isinstance(obj, dict) else None
-    return check_fact(fact)
+    return check_fact(obj.get("fact") if isinstance(obj, dict) else None)
 
 
-# --------------------------------------------------------------------------
-# Поиск адреса и очереди
-# --------------------------------------------------------------------------
+class Dtek:
+    """Ленивое подключение к сайту: страница грузится один раз за запуск."""
+
+    def __init__(self):
+        self.src = self.fact = self.name = None
+        self.err = ""
+        self.tried = False
+        self._streets = None
+        self._houses = {}
+
+    def _open(self, *classes) -> bool:
+        errs = []
+        for cls in classes:
+            src = cls()
+            try:
+                self.fact, self.src, self.name = src.load(), src, cls.name
+                return True
+            except Exception as e:
+                errs.append(f"{cls.__name__}: {type(e).__name__}: {str(e)[:200]}")
+                log(errs[-1])
+                src.close()
+        self.err = "; ".join(errs)
+        return False
+
+    def ready(self) -> bool:
+        if not self.tried:
+            self.tried = True
+            if not self._open(HttpSource, BrowserSource) and MIRROR_URL:
+                try:
+                    self.fact, self.name = fetch_mirror(), "зеркало"
+                except Exception as e:
+                    self.err += f"; mirror: {e}"
+        return self.fact is not None
+
+    def ajax(self, fields) -> dict:
+        if not self.ready() or not self.src:
+            raise SourceError("сайт ДТЭК недоступен")
+        try:
+            return self.src.ajax(fields)
+        except SourceError:
+            if isinstance(self.src, HttpSource):  # страница отдалась, а ajax — нет: пробуем браузером
+                self.src = None
+                if self._open(BrowserSource):
+                    return self.src.ajax(fields)
+            raise
+
+    def streets(self) -> dict:
+        if self._streets is None:
+            st = self.ajax([("method", "getStreets")]).get("streets")
+            if not isinstance(st, dict) or not st:
+                raise SourceError("getStreets: пустой список")
+            self._streets = {c: (list(v.values()) if isinstance(v, dict) else list(v or [])) for c, v in st.items()}
+        return self._streets
+
+    def houses(self, city: str, street: str) -> dict:
+        key = (city, street)
+        if key not in self._houses:
+            data = self.ajax([("method", "getHomeNum"),
+                              ("data[0][name]", "city"), ("data[0][value]", city),
+                              ("data[1][name]", "street"), ("data[1][value]", street),
+                              ("data[2][name]", "house_num"), ("data[2][value]", "")]).get("data")
+            if not isinstance(data, dict):
+                raise SourceError("getHomeNum: нет data")
+            self._houses[key] = {k: v for k, v in data.items() if k != "-" and isinstance(v, dict)}
+        return self._houses[key]
+
+    def close(self):
+        if self.src:
+            self.src.close()
+
+
+# ==========================================================================
+# Адреса
+# ==========================================================================
 
 RU2UA = str.maketrans({"ы": "и", "э": "е", "ё": "е", "ъ": "", "’": "", "'": "", "ʼ": "", "`": ""})
 CITY_WORDS = {"м", "місто", "город", "г", "с", "село", "смт", "с-ще", "селище", "сщ", "сел"}
@@ -276,8 +339,7 @@ HOUSE_LAT = str.maketrans({"a": "а", "b": "б", "v": "в", "g": "г", "d": "д"
 def _norm(s: str, drop: set) -> str:
     s = str(s).lower().translate(RU2UA)
     s = re.sub(r"\(.*?\)", " ", s)
-    toks = [t for t in re.split(r"[\s.,]+", s) if t and t not in drop]
-    return " ".join(toks)
+    return " ".join(t for t in re.split(r"[\s.,]+", s) if t and t not in drop)
 
 
 def norm_city(s):
@@ -290,8 +352,7 @@ def norm_street(s):
 
 def norm_house(s: str) -> str:
     s = re.sub(r"[\s\-–_]", "", str(s).lower().translate(HOUSE_LAT))
-    # ДТЭК пишет литеру через слэш: «1/А» == «1а» (но «1/1» ≠ «11»)
-    return re.sub(r"(?<=\d)[/\\](?=[^\d/\\])", "", s)
+    return re.sub(r"(?<=\d)[/\\](?=[^\d/\\])", "", s)  # «1/А» == «1а», но «1/1» ≠ «11»
 
 
 def best_match(query: str, candidates, normf) -> list:
@@ -303,15 +364,13 @@ def best_match(query: str, candidates, normf) -> list:
     words = [c for c, n in normed.items() if q and (q in n.split() or set(q.split()) <= set(n.split()))]
     if words:
         return words
-    scored = sorted(((difflib.SequenceMatcher(None, q, n).ratio(), c) for c, n in normed.items()),
-                    key=lambda x: -x[0])
+    scored = sorted(((difflib.SequenceMatcher(None, q, n).ratio(), c) for c, n in normed.items()), key=lambda x: -x[0])
     return [c for s, c in scored if s >= 0.82][:3]
 
 
 def suggestions(query: str, candidates, normf, n=5) -> str:
     q = normf(query)
-    scored = sorted(((difflib.SequenceMatcher(None, q, normf(c)).ratio(), c) for c in candidates),
-                    key=lambda x: -x[0])
+    scored = sorted(((difflib.SequenceMatcher(None, q, normf(c)).ratio(), c) for c in candidates), key=lambda x: -x[0])
     return ", ".join(c for _, c in scored[:n])
 
 
@@ -320,50 +379,8 @@ def match_house(q: str, houses: dict):
     for k in houses:
         if norm_house(k) == nq:
             return k
-    pref = [k for k in houses if norm_house(k).startswith(nq)
-            and not norm_house(k)[len(nq):len(nq) + 1].isalnum()]
+    pref = [k for k in houses if norm_house(k).startswith(nq) and not norm_house(k)[len(nq):len(nq) + 1].isalnum()]
     return pref[0] if len(pref) == 1 else None
-
-
-def get_houses(src, city: str, street: str) -> dict:
-    resp = src.ajax([("method", "getHomeNum"),
-                     ("data[0][name]", "city"), ("data[0][value]", city),
-                     ("data[1][name]", "street"), ("data[1][value]", street),
-                     ("data[2][name]", "house_num"), ("data[2][value]", "")])
-    data = resp.get("data")
-    if not isinstance(data, dict):
-        raise SourceError("getHomeNum: нет data")
-    return {k: v for k, v in data.items() if k != "-" and isinstance(v, dict)}
-
-
-def resolve_address(src, a: dict, cache: dict) -> dict:
-    streets = src.ajax([("method", "getStreets")]).get("streets")
-    if not isinstance(streets, dict) or not streets:
-        raise SourceError("getStreets: пустой список")
-    cities = best_match(a["city"], list(streets), norm_city)
-    if not cities:
-        raise AddressError(f"Не нашёл населённый пункт «{a['city']}». Похожие: "
-                           + suggestions(a["city"], streets, norm_city))
-    for c in cities:
-        lst = streets[c]
-        lst = list(lst.values()) if isinstance(lst, dict) else list(lst or [])
-        m = best_match(a["street"], [s for s in lst if isinstance(s, str)], norm_street)
-        if m:
-            city, street = c, m[0]
-            break
-    else:
-        lst = streets[cities[0]]
-        lst = list(lst.values()) if isinstance(lst, dict) else list(lst or [])
-        raise AddressError(f"Не нашёл улицу «{a['street']}» в «{cities[0]}». Похожие: "
-                           + suggestions(a["street"], lst, norm_street))
-    if (city, street) not in cache:
-        cache[(city, street)] = get_houses(src, city, street)
-    houses = cache[(city, street)]
-    house = match_house(a["house"], houses)
-    if not house:
-        some = ", ".join(sorted(houses, key=lambda x: (len(x), x))[:40])
-        raise AddressError(f"Нет дома «{a['house']}» на «{street}» ({city}). В базе есть: {some}")
-    return {"city": city, "street": street, "house": house}
 
 
 def house_info(rec: dict) -> dict:
@@ -376,78 +393,96 @@ def house_info(rec: dict) -> dict:
             "end": str(rec.get("end_date") or "").strip()}
 
 
-def lookup_home(src, a: dict, st: dict, cache: dict) -> dict:
-    res = st.get("resolved")
-    if not res:
-        if st.get("err") and st.get("err_at") and st.get("err_v") == RESOLVER_VERSION:
-            if now() - dt.datetime.fromisoformat(st["err_at"]) < dt.timedelta(hours=RESOLVE_RETRY_HOURS):
-                raise AddressError(st["err"])
-        try:
-            res = resolve_address(src, a, cache)
-        except AddressError:
-            st["err_at"] = now().isoformat()
-            st["err_v"] = RESOLVER_VERSION
-            raise
-        st["resolved"] = res
-    key = (res["city"], res["street"])
-    if key not in cache:
-        cache[key] = get_houses(src, *key)
-    rec = cache[key].get(res["house"])
-    if rec is None:
-        st.pop("resolved", None)
-        raise AddressError("Дом пропал из базы ДТЭК — поищу адрес заново при следующей проверке.")
-    info = house_info(rec)
-    info["resolved"] = res
-    return info
+HOUSE_RX = re.compile(r"(?:^|\s)(?:буд\.?|будинок|дом|д\.|№)?\s*(\d+\s*[/\-]?\s*[а-яіїєґa-z]?(?:/\S+)?)$", re.I)
 
 
-def lookup_all(src, addresses, state) -> dict:
-    homes, cache = {}, {}
-    for a in addresses:
-        st = state["addr"].setdefault(a["id"], {})
-        try:
-            homes[a["id"]] = lookup_home(src, a, st, cache)
-        except AddressError as e:
-            homes[a["id"]] = {"error": str(e)}
-        except SourceError:
-            if st.get("group") or a.get("group"):
-                homes[a["id"]] = {}  # очередь уже знаем — обойдёмся без свежей информации по дому
-            else:
-                raise
-    return homes
+def parse_user_text(text: str):
+    """→ ("group", "GPV5.1") | ("ask_sub", "5") | ("addr", город, улица, дом) | ("need_house",) | None."""
+    t = re.sub(r"\s+", " ", text.strip().strip(".!"))
+    compact = t.lower().replace(" ", "")
+    m = re.fullmatch(r"(?:черга|чергу|очередь|очереди|група|группа|гпв|gpv)?№?([1-6])[.,]([12])", compact)
+    if m:
+        return ("group", f"GPV{m.group(1)}.{m.group(2)}")
+    if re.fullmatch(r"(?:черга|чергу|очередь|група|группа)?№?([1-6])", compact):
+        return ("ask_sub", compact[-1])
+    parts = [p.strip() for p in re.split(r"[,;\n]+", t) if p.strip()]
+    if not parts or not re.search(r"[а-яіїєґa-z]", t, re.I) or (not re.search(r"\d", t) and len(t.split()) == 1):
+        return None
+    m = HOUSE_RX.search(parts[-1])
+    if not m:
+        return ("need_house",)
+    house = re.sub(r"\s+", "", m.group(1))
+    rest = parts[-1][:m.start()].strip()
+    parts = parts[:-1] + ([rest] if rest else [])
+    if not parts:
+        return ("need_house",)
+    city, street = (parts[0], " ".join(parts[1:])) if len(parts) >= 2 else ("", parts[0])
+    return ("addr", city, street, house)
 
 
-def fetch_all(addresses, state):
-    errors = []
-    for cls in (HttpSource, BrowserSource):
-        src = None
-        try:
-            src = cls()
-            fact = src.load()
-            homes = lookup_all(src, addresses, state)
-            return fact, homes, cls.name, None
-        except Exception as e:
-            msg = f"{cls.__name__}: {type(e).__name__}: {str(e)[:200]}"
-            errors.append(msg)
-            log(msg)
-        finally:
-            if src:
-                src.close()
-    if MIRROR_URL:
-        try:
-            return fetch_mirror(), {}, "зеркало", None
-        except Exception as e:
-            errors.append(f"mirror: {e}")
-    return None, {}, None, "; ".join(errors)
+def resolve_text(dtek: Dtek, city: str, street: str, house: str) -> dict:
+    """Находит адрес в базе ДТЭК. Город не указан → Одесса, или первое слово — город."""
+    cat = dtek.streets()
+    keys = list(cat)
+    explicit = bool(city)
+    if explicit:
+        cities = best_match(city, keys, norm_city)
+        if not cities:
+            raise AddressError(f"Не нашёл населённый пункт «{city}». Похожие: {suggestions(city, keys, norm_city)}")
+    else:
+        words, cities = street.split(), []
+        for k in range(min(3, len(words) - 1), 0, -1):  # «Лиманка Перлинна 1а» — без запятых
+            ex = [c for c in keys if norm_city(c) == norm_city(" ".join(words[:k]))]
+            if ex:
+                cities, street, explicit = ex, " ".join(words[k:]), True
+                break
+        if not cities:
+            cities = [c for c in keys if norm_city(c) == norm_city(DEFAULT_CITY)]
+    found = None
+    for c in cities:
+        m = best_match(street, [s for s in cat[c] if isinstance(s, str)], norm_street)
+        if m:
+            found = (c, m[0])
+            break
+    if not found and not explicit:  # нет в Одессе — ищем такую улицу по всей области
+        hits = [c for c in keys if any(norm_street(s) == norm_street(street) for s in cat[c] if isinstance(s, str))]
+        if len(hits) == 1:
+            found = (hits[0], next(s for s in cat[hits[0]] if norm_street(s) == norm_street(street)))
+        elif len(hits) > 1:
+            raise AddressError(f"Улица «{street}» есть в нескольких местах: {', '.join(hits[:8])}. "
+                               "Пришли с населённым пунктом, например: «Лиманка, Перлинна, 1а».")
+    if not found:
+        where = cities[0] if cities else DEFAULT_CITY
+        sug = suggestions(street, cat.get(where, []), norm_street) if where in cat else ""
+        raise AddressError(f"Не нашёл улицу «{street}» в «{where}». "
+                           + (f"Похожие: {sug}. " if sug else "")
+                           + "Названия — как на сайте ДТЭК, по-украински.")
+    city, street = found
+    houses = dtek.houses(city, street)
+    hk = match_house(house, houses)
+    if not hk:
+        some = ", ".join(sorted(houses, key=lambda x: (len(x), x))[:40])
+        raise AddressError(f"Нет дома «{house}» на «{street}» ({city}). В базе есть: {some}")
+    return {"city": city, "street": street, "house": hk}
 
 
-# --------------------------------------------------------------------------
+def addr_id(res: dict) -> str:
+    return hashlib.sha1(f"{res['city']}|{res['street']}|{res['house']}".encode()).hexdigest()[:10]
+
+
+def addr_label(a: dict) -> str:
+    c = re.sub(r"^(м\.|с\.|смт\.?|с-ще)\s*", "", a["city"]).strip()
+    s = re.sub(r"^(вул\.|вулиця)\s*", "", a["street"]).strip()
+    base = f"{s} {a['house']}"
+    return base if norm_city(c) == norm_city(DEFAULT_CITY) else f"{c}, {base}"
+
+
+# ==========================================================================
 # График
-# --------------------------------------------------------------------------
+# ==========================================================================
 
 # Каждый час — два получаса: '1' свет есть, '0' света нет, '?' возможно отключение
-HOUR = {"yes": "11", "no": "00", "first": "01", "second": "10",
-        "maybe": "??", "mfirst": "?1", "msecond": "1?"}
+HOUR = {"yes": "11", "no": "00", "first": "01", "second": "10", "maybe": "??", "mfirst": "?1", "msecond": "1?"}
 WD = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"]
 
 
@@ -468,8 +503,7 @@ def fact_days(fact: dict) -> dict:
         except (TypeError, ValueError):
             continue
         if isinstance(day, dict):
-            d = dt.datetime.fromtimestamp(ts + 3 * 3600, TZ).date()  # ключ = полночь по Киеву
-            out[d.isoformat()] = day
+            out[dt.datetime.fromtimestamp(ts + 3 * 3600, TZ).date().isoformat()] = day  # ключ = полночь по Киеву
     return out
 
 
@@ -515,27 +549,24 @@ def rel_day(d: dt.date, today: dt.date) -> str:
     return {0: "сегодня", 1: "завтра"}.get((d - today).days) or f"{WD[d.weekday()]} {d:%d.%m}"
 
 
-def fmt_day(slots, d: dt.date, today: dt.date) -> str:
-    lines = [f"<b>{day_title(d, today)}</b>"]
+def fmt_day(slots, d: dt.date, today: dt.date, title: bool = True) -> str:
+    lines = [f"<b>{day_title(d, today)}</b>"] if title else []
     if slots is None:
-        return lines[0] + "\nнет данных"
+        return "\n".join(lines + ["ДТЭК ещё не опубликовал график"])
     ivs = intervals(slots)
     off = sum(e - s for s, e, k in ivs if k == "0") * 30
     if not off:
         lines.append("🟢 Отключений нет")
     for s, e, k in ivs:
-        if k == "0":
-            lines.append(f"🔴 {t_idx(s)}–{t_idx(e)} · {fmt_dur((e - s) * 30)}")
-        else:
-            lines.append(f"🟡 {t_idx(s)}–{t_idx(e)} · возможно")
+        lines.append(f"🔴 {t_idx(s)}–{t_idx(e)} · {fmt_dur((e - s) * 30)}" if k == "0"
+                     else f"🟡 {t_idx(s)}–{t_idx(e)} · возможно")
     if off:
         lines.append(f"Без света: {fmt_dur(off)}")
     return "\n".join(lines)
 
 
 def short_day(slots: str) -> str:
-    ivs = [f"{t_idx(s)}–{t_idx(e)}" for s, e, k in intervals(slots) if k == "0"]
-    return ", ".join(ivs) or "без отключений"
+    return ", ".join(f"{t_idx(s)}–{t_idx(e)}" for s, e, k in intervals(slots) if k == "0") or "без отключений"
 
 
 def timeline(sched: dict) -> list:
@@ -569,9 +600,19 @@ def is_unscheduled(sub_type: str) -> bool:
     return any(w in s for w in ("екстрен", "аварі", "планов", "ремонт", "экстрен", "авари"))
 
 
-# --------------------------------------------------------------------------
+def group_days(fact: dict, group: str, today: dt.date) -> dict:
+    out = {}
+    for d_iso, day in fact_days(fact).items():
+        if dt.date.fromisoformat(d_iso) >= today:
+            slots = day_slots(day, group)
+            if slots is not None:
+                out[d_iso] = slots
+    return out
+
+
+# ==========================================================================
 # Погода (Open-Meteo, без ключа)
-# --------------------------------------------------------------------------
+# ==========================================================================
 
 WMO = {0: ("☀️", "ясно"), 1: ("🌤", "в основном ясно"), 2: ("⛅", "переменная облачность"),
        3: ("☁️", "пасмурно"), 45: ("🌫", "туман"), 48: ("🌫", "туман с изморозью"),
@@ -595,24 +636,25 @@ def http_json(url: str, params: dict):
         return json.loads(r.read().decode("utf-8"))
 
 
-def weather_place(addresses, state):
+def weather_place(state, city: str):
     lat, lon = env("WEATHER_LAT"), env("WEATHER_LON")
     if lat and lon:
         return float(lat), float(lon), env("WEATHER_PLACE")
-    if state.get("geo"):
-        return tuple(state["geo"])
-    city = norm_city(addresses[0]["city"]) if addresses else ""
+    key = norm_city(city or DEFAULT_CITY)
+    cache = state.setdefault("geo", {})
+    if key in cache:
+        return tuple(cache[key])
     geo = ODESA
     try:
         res = http_json("https://geocoding-api.open-meteo.com/v1/search",
-                        {"name": city, "count": 20, "language": "uk", "countryCode": "UA"}).get("results") or []
+                        {"name": key, "count": 20, "language": "uk", "countryCode": "UA"}).get("results") or []
         res.sort(key=lambda r: ("одес" not in str(r.get("admin1", "")).lower(), -(r.get("population") or 0)))
         if res:
-            geo = (res[0]["latitude"], res[0]["longitude"], res[0].get("name") or city)
+            geo = (res[0]["latitude"], res[0]["longitude"], res[0].get("name") or key)
     except Exception as e:
         log(f"геокодер: {e}")
         return ODESA
-    state["geo"] = list(geo)
+    cache[key] = list(geo)
     return geo
 
 
@@ -621,8 +663,8 @@ def fmt_temp(x) -> str:
     return f"+{v}°" if v > 0 else (f"−{-v}°" if v < 0 else "0°")
 
 
-def weather_text(addresses, state, day: dt.date, from_hour: int = 0) -> str:
-    lat, lon, place = weather_place(addresses, state)
+def weather_text(state, city: str, day: dt.date, from_hour: int = 0) -> str:
+    lat, lon, place = weather_place(state, city)
     try:
         w = http_json("https://api.open-meteo.com/v1/forecast", {
             "latitude": lat, "longitude": lon, "timezone": "Europe/Kyiv", "wind_speed_unit": "ms",
@@ -647,8 +689,7 @@ def weather_text(addresses, state, day: dt.date, from_hour: int = 0) -> str:
     if d.get("temperature_2m_min") is not None and d.get("temperature_2m_max") is not None:
         line = f"🌡 от {fmt_temp(d['temperature_2m_min'])} до {fmt_temp(d['temperature_2m_max'])}"
         parts = [f"{name} {fmt_temp(by_hour[h]['temperature_2m'])}" for name, h in
-                 (("утром", 8), ("днём", 14), ("вечером", 20))
-                 if by_hour.get(h, {}).get("temperature_2m") is not None]
+                 (("утром", 8), ("днём", 14), ("вечером", 20)) if by_hour.get(h, {}).get("temperature_2m") is not None]
         lines.append(line + (" · " + ", ".join(parts) if parts else ""))
     prob, rain = d.get("precipitation_probability_max"), d.get("precipitation_sum")
     if (prob or 0) >= 30 or (rain or 0) >= 0.5:
@@ -676,42 +717,9 @@ def weather_text(addresses, state, day: dt.date, from_hour: int = 0) -> str:
     return "\n".join(lines)
 
 
-def morning_text(addresses, state, t: dt.datetime) -> str:
-    today = t.date()
-    out = [f"☀️ <b>Доброе утро!</b> {WD_FULL[today.weekday()]}, {today.day} {MONTHS[today.month - 1]}"]
-    for a in addresses:
-        st = state["addr"].get(a["id"], {})
-        slots = state["sched"].get(a["id"], {}).get(today.isoformat())
-        head = (f"💡 <b>Свет</b>" + (f" · {html.escape(a['label'])}" if len(addresses) > 1 else "")
-                + (f" · очередь {show_group(st['group'])}" if st.get("group") else ""))
-        body = (fmt_day(slots, today, today).split("\n", 1)[1] if slots
-                else "ДТЭК пока не опубликовал график на сегодня")
-        nxt = [x for x in timeline(state["sched"].get(a["id"], {})) if x[2] == "0" and x[0] <= t < x[1]]
-        if nxt:
-            body = f"Сейчас света нет до {fmt_end(nxt[0][1], today)}\n" + body
-        if st.get("home") and is_unscheduled(st["home"].split("|")[0]):
-            body += f"\n⚡ {html.escape(st['home'].replace('|', ' '))}"
-        out.append(f"{head}\n{body}")
-    out.append(weather_text(addresses, state, today, from_hour=t.hour))
-    return "\n\n".join(out)
-
-
-def morning_due(state, t: dt.datetime):
-    if MORNING_TIME.lower() in ("off", "no", "нет", "0", "false"):
-        return None
-    try:
-        hh, mm = (int(x) for x in MORNING_TIME.split(":"))
-    except ValueError:
-        return None
-    due = t.replace(hour=hh, minute=mm, second=0, microsecond=0)
-    if state.get("morning_sent") == t.date().isoformat() or t > due + dt.timedelta(hours=3):
-        return None
-    return due
-
-
-# --------------------------------------------------------------------------
-# Состояние
-# --------------------------------------------------------------------------
+# ==========================================================================
+# Состояние и пользователи
+# ==========================================================================
 
 def load_state() -> dict:
     try:
@@ -719,8 +727,13 @@ def load_state() -> dict:
             st = json.load(f)
     except (OSError, ValueError):
         st = {}
-    for k, v in (("addr", {}), ("sched", {}), ("reminded", {}), ("fail", 0), ("tg_offset", 0)):
+    return st
+
+
+def base_state(st: dict) -> dict:
+    for k, v in (("users", {}), ("addrs", {}), ("gsched", {}), ("reminded", {}), ("fail", 0), ("tg_offset", 0)):
         st.setdefault(k, v)
+    st["v"] = 2
     return st
 
 
@@ -732,40 +745,116 @@ def save_state(state: dict) -> None:
     os.replace(tmp, STATE_FILE)
 
 
-def parse_addresses(text: str) -> list:
-    """Строки вида «Метка; населённый пункт; улица; дом[; очередь]»."""
-    out = []
-    for raw in text.replace("\\n", "\n").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#"):
+def migrate(state: dict) -> list:
+    """Переносит состояние первой версии (один адрес из секрета ADDRESSES) в подписки."""
+    if state.get("v") == 2:
+        return []
+    chats = [str(c) for c in state.get("chats", [])] or ([str(state["chat_id"])] if state.get("chat_id") else [])
+    old_addr, old_sched = state.get("addr", {}), state.get("sched", {})
+    names = state.get("names", {})
+    keep = {k: state[k] for k in ("tg_offset", "fail", "last_ok", "last_source", "last_update", "geo",
+                                  "commands_set") if k in state}
+    state.clear()
+    state.update(keep)
+    base_state(state)
+    group_of, subs = {}, []
+    for oid, st in old_addr.items():
+        res, g = st.get("resolved"), st.get("group")
+        if not (res and g):
             continue
-        parts = [p.strip() for p in re.split(r"[;|]", line)]
-        if len(parts) == 3:
-            parts = [f"{parts[1]} {parts[2]}"] + parts
-        if len(parts) < 4:
-            log("Пропускаю строку адреса: нужно «Метка; город; улица; дом»")
+        aid = addr_id(res)
+        state["addrs"][aid] = dict(res, group=g, home=st.get("home", ""))
+        state["gsched"].setdefault(g, {}).update(old_sched.get(oid, {}))
+        group_of[oid] = g
+        subs.append({"addr": aid, "since": "2000-01-01T00:00:00+02:00"})
+    for i, c in enumerate(chats):
+        state["users"][c] = {"name": names.get(c, ""), "subs": [dict(s) for s in subs],
+                             "joined": now().isoformat()}
+        if i == 0:
+            state["owner"] = c
+    return chats
+
+
+def migrate_reminded(old: dict, state: dict, chats: list, group_of: dict) -> None:
+    for k, v in old.items():
+        parts = k.split("|")
+        g = group_of.get(parts[0])
+        if g:
+            kind = "on" if len(parts) == 3 else "rem"
+            for c in chats:
+                state["reminded"][f"{c}|{g}|{kind}|{parts[-1]}"] = v
+
+
+def sub_group(state, sub) -> str | None:
+    return state["addrs"].get(sub["addr"], {}).get("group") if "addr" in sub else sub.get("group")
+
+
+def sub_label(state, sub) -> str:
+    if "addr" in sub and sub["addr"] in state["addrs"]:
+        return addr_label(state["addrs"][sub["addr"]])
+    return f"очередь {show_group(sub.get('group', '?'))}"
+
+
+def user_groups(state, uid) -> dict:
+    """{группа: {"labels": [адреса], "since": datetime, "addrs": [id]}} для пользователя."""
+    out = {}
+    for sub in state["users"].get(uid, {}).get("subs", []):
+        g = sub_group(state, sub)
+        if not g:
             continue
-        label, city, street, house = parts[:4]
-        group = norm_group(parts[4]) if len(parts) > 4 and parts[4] else ""
-        aid = hashlib.sha1(f"{city}|{street}|{house}".lower().encode()).hexdigest()[:10]
-        out.append({"id": aid, "label": label or f"{street} {house}", "city": city,
-                    "street": street, "house": house, "group": group})
+        e = out.setdefault(g, {"labels": [], "since": None, "addrs": []})
+        if "addr" in sub:
+            e["labels"].append(addr_label(state["addrs"][sub["addr"]]))
+            e["addrs"].append(sub["addr"])
+        since = dt.datetime.fromisoformat(sub.get("since") or "2000-01-01T00:00:00+02:00")
+        e["since"] = since if e["since"] is None else min(e["since"], since)
     return out
 
 
-# --------------------------------------------------------------------------
+def subscribers(state, group) -> dict:
+    out = {}
+    for uid in state["users"]:
+        ug = user_groups(state, uid)
+        if group in ug:
+            out[uid] = ug[group]
+    return out
+
+
+def addr_users(state, aid) -> list:
+    return [uid for uid, u in state["users"].items() if any(s.get("addr") == aid for s in u.get("subs", []))]
+
+
+def group_line(group: str, labels: list) -> str:
+    if labels:
+        return f"🏠 {html.escape('; '.join(labels))} · очередь <b>{show_group(group)}</b>"
+    return f"🔌 Очередь <b>{show_group(group)}</b>"
+
+
+def user_city(state, uid) -> str:
+    for sub in state["users"].get(uid, {}).get("subs", []):
+        if "addr" in sub and sub["addr"] in state["addrs"]:
+            return state["addrs"][sub["addr"]]["city"]
+    return DEFAULT_CITY
+
+
+def person_name(chat: dict) -> str:
+    name = " ".join(x for x in (chat.get("first_name"), chat.get("last_name")) if x) or "без имени"
+    return name + (f" (@{chat['username']})" if chat.get("username") else "")
+
+
+# ==========================================================================
 # Telegram
-# --------------------------------------------------------------------------
+# ==========================================================================
 
 class Telegram:
     def __init__(self, token: str):
         self.base = f"https://api.telegram.org/bot{token}/"
 
-    def call(self, method: str, **params):
+    def call(self, method: str, http_timeout: int = 40, **params):
         req = urllib.request.Request(self.base + method, data=json.dumps(params).encode(),
                                      headers={"Content-Type": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=40) as r:
+            with urllib.request.urlopen(req, timeout=http_timeout) as r:
                 obj = json.loads(r.read().decode())
         except urllib.error.HTTPError as e:
             try:
@@ -778,41 +867,38 @@ class Telegram:
 
 
 class Outbox:
-    """Рассылка всем подписчикам (state["chats"]) или ответ в один чат."""
-
     def __init__(self, tg, state):
         self.tg, self.state = tg, state
         self.sent = []  # (chat_id, text)
 
-    def send_to(self, chat_id, text: str, quiet_at_night: bool = False) -> bool:
-        self.sent.append((chat_id, text))
+    def send_to(self, uid, text: str, quiet_at_night: bool = False) -> bool:
+        self.sent.append((str(uid), text))
         if DRY_RUN or not self.tg:
-            print(f"\n----- сообщение → {chat_id} -----\n" + text, flush=True)
+            print(f"\n----- сообщение → {uid} -----\n" + text, flush=True)
             return True
         silent = quiet_at_night and (now().hour >= 23 or now().hour < 7)  # ночью без звука
         try:
-            self.tg.call("sendMessage", chat_id=chat_id, text=text[:4000], parse_mode="HTML",
+            self.tg.call("sendMessage", chat_id=int(uid), text=text[:4000], parse_mode="HTML",
                          disable_web_page_preview=True, disable_notification=silent)
             return True
         except Exception as e:
             log(f"не отправилось: {e}")
             if "blocked" in str(e).lower() or "deactivated" in str(e).lower():
-                remove_chat(self.state, chat_id)  # человек заблокировал бота
+                self.state["users"].pop(str(uid), None)  # человек заблокировал бота
             return False
 
-    def send(self, text: str, quiet_at_night: bool = False) -> bool:
-        ok = False
-        for cid in list(self.state.get("chats", [])):
-            ok = self.send_to(cid, text, quiet_at_night) or ok
-        return ok
+    def owner(self, text: str) -> None:
+        if self.state.get("owner"):
+            self.send_to(self.state["owner"], text)
 
 
-def get_updates(tg, state) -> list:
+def get_updates(tg, state, poll: int = 0) -> list:
+    """poll > 0 — ждать новые сообщения до poll секунд (long polling)."""
     if not tg:
         return []
     try:
-        ups = tg.call("getUpdates", offset=state.get("tg_offset", 0), timeout=0,
-                      allowed_updates=["message"])
+        ups = tg.call("getUpdates", http_timeout=poll + 15, offset=state.get("tg_offset", 0),
+                      timeout=poll, allowed_updates=["message"])
     except Exception as e:
         log(f"getUpdates: {e}")
         return []
@@ -821,416 +907,556 @@ def get_updates(tg, state) -> list:
     return ups
 
 
-def remove_chat(state, chat_id) -> None:
-    state["chats"] = [c for c in state.get("chats", []) if c != chat_id]
-    state.setdefault("names", {}).pop(str(chat_id), None)
+# ==========================================================================
+# Тексты
+# ==========================================================================
+
+def features_text() -> str:
+    on = ", пишу «свет включили»" if NOTIFY_ON else ""
+    morning = f", а в {MORNING_TIME} присылаю сводку: свет и погода на день" if MORNING_TIME.lower() not in OFF_WORDS else ""
+    return (f"Предупреждаю за {fmt_dur(LEAD_MIN)} до отключения{on}, сообщаю, когда ДТЭК меняет график "
+            f"и публикует график на завтра{morning}.")
 
 
-def person_name(chat: dict) -> str:
-    name = " ".join(x for x in (chat.get("first_name"), chat.get("last_name")) if x) or "без имени"
-    return name + (f" (@{chat['username']})" if chat.get("username") else "")
+HOW_TO = ("Пришли адрес одной строкой: <b>населённый пункт, улица, дом</b>, например "
+          "«Лиманка, Перлинна, 1а». Если это Одесса, город можно не писать: «Дерибасівська, 5». "
+          "Или просто номер очереди, например <b>5.1</b>.")
+
+HELP = ("<b>Команды</b>\n/today — свет сегодня\n/tomorrow — завтра\n/status — что сейчас\n"
+        "/weather — погода\n/morning — утренняя сводка\n/my — мои адреса\n/stop — отписаться от всего\n\n"
+        "Добавить адрес — просто пришли его, например «Лиманка, Перлинна, 1а» или «5.1».")
 
 
-def resolve_chats(state, updates):
-    """Подписчики = все, кто нажал Start у бота. Возвращает новых: [(chat_id, имя)]."""
-    chats = state.setdefault("chats", [])
-    names = state.setdefault("names", {})
-    if state.get("chat_id") and state["chat_id"] not in chats:  # старый формат: один чат
-        chats.insert(0, state.pop("chat_id"))
-    for cid in re.split(r"[,\s]+", env("TELEGRAM_CHAT_ID")):
-        if cid.lstrip("-").isdigit() and int(cid) not in chats:
-            chats.append(int(cid))
-    new = []
-    for u in updates:
-        msg = u.get("message") or {}
-        chat = msg.get("chat") or {}
-        text = (msg.get("text") or "").strip().lower()
-        cid = chat.get("id")
-        if chat.get("type") != "private" or not cid:
-            continue
-        if text.startswith("/stop") and cid in chats:
-            remove_chat(state, cid)
-            new.append((cid, None))  # None = отписался
-        elif cid not in chats and (text.startswith("/start") or not chats):
-            chats.append(cid)
-            names[str(cid)] = person_name(chat)
-            new.append((cid, names[str(cid)]))
-            log("новый подписчик")
-    return new
+def welcome_text(state, uid) -> str:
+    u = state["users"][uid]
+    lines = ["👋 <b>Привет! Это свет-бот</b> — графики отключений ДТЭК Одесские электросети.", "",
+             features_text(), ""]
+    if u.get("subs"):
+        lines += [my_text(state, uid), "", "Добавить ещё — просто пришли адрес или очередь."]
+    else:
+        lines += [HOW_TO]
+    return "\n".join(lines)
 
 
-# --------------------------------------------------------------------------
-# Логика уведомлений
-# --------------------------------------------------------------------------
+def my_text(state, uid) -> str:
+    subs = state["users"].get(uid, {}).get("subs", [])
+    if not subs:
+        return "У тебя пока нет адресов. " + HOW_TO
+    lines = ["📋 <b>Твои адреса и очереди</b>"]
+    for i, s in enumerate(subs, 1):
+        g = sub_group(state, s)
+        lab = sub_label(state, s)
+        tail = f" · очередь {show_group(g)}" if g and "addr" in s else ("" if g else " · вне графика")
+        lines.append(f"{i}. {html.escape(lab)}{tail} — удалить: /del{i}")
+    return "\n".join(lines)
 
-def addr_line(a: dict, st: dict) -> str:
-    g = st.get("group")
-    return f"🏠 {html.escape(a['label'])}" + (f" · очередь <b>{show_group(g)}</b>" if g else "")
 
-
-def full_schedule(aid: str, state: dict, today: dt.date) -> str:
-    sched = state["sched"].get(aid, {})
+def schedule_block(state, group, today: dt.date) -> str:
+    sched = state["gsched"].get(group, {})
     days = [d for d in sorted(sched) if dt.date.fromisoformat(d) >= today]
     if not days:
         return "Графика пока нет."
     return "\n\n".join(fmt_day(sched[d], dt.date.fromisoformat(d), today) for d in days)
 
 
-def process(fact: dict, homes: dict, addresses: list, state: dict, today: dt.date) -> list:
-    msgs = []
-    days = fact_days(fact)
-    upd = str(fact.get("update") or "").strip()
-    upd_line = f"\n<i>ДТЭК обновил: {html.escape(upd)}</i>" if upd else ""
-    for a in addresses:
-        aid = a["id"]
-        st = state["addr"].setdefault(aid, {})
-        h = homes.get(aid) or {}
-
-        if h.get("error"):
-            if st.get("err") != h["error"]:
-                msgs.append(f"❗ <b>{html.escape(a['label'])}</b>: {html.escape(h['error'])}\n"
-                            "Проверь адрес в секрете ADDRESSES (можно указать очередь вручную пятым полем).")
-            st["err"] = h["error"]
-        elif "groups" in h:
-            st.pop("err", None)
-            st.pop("err_at", None)
-
-        group = a.get("group") or (h.get("groups") or [None])[0] or st.get("group")
-        if "groups" in h and not h["groups"] and not a.get("group"):
-            if not st.get("nogroup"):
-                msgs.append(f"ℹ️ {html.escape(a['label'])}: ДТЭК не относит этот дом ни к одной очереди "
-                            "(похоже, его не отключают по графику). Сообщу, если это изменится.")
-                st["nogroup"] = True
-            group = None
-        elif h.get("groups"):
-            st.pop("nogroup", None)
-        if not group:
-            continue
-
-        old_group = st.get("group")
-        group_changed = bool(old_group and old_group != group)
-        st["group"] = group
-        sched = state["sched"].setdefault(aid, {})
-        if group_changed:
-            sched.clear()
-
-        changes = []
-        for d_iso, day in sorted(days.items()):
-            d = dt.date.fromisoformat(d_iso)
-            if d < today:
-                continue
-            slots = day_slots(day, group)
-            if slots is None:
-                continue
-            old = sched.get(d_iso)
-            sched[d_iso] = slots
-            if old != slots:
-                changes.append((d, old, slots))
-
-        if not st.get("init") or group_changed:
-            res = st.get("resolved") or h.get("resolved")
-            where = (f"\n📍 {html.escape(res['city'])}, {html.escape(res['street'])}, {html.escape(res['house'])}"
-                     if res else "")
-            if group_changed:
-                head = f"🔀 <b>Очередь изменилась: {show_group(old_group)} → {show_group(group)}</b>"
-            else:
-                head = ("✅ <b>Свет-бот запущен</b>\n"
-                        f"Предупрежу за {fmt_dur(LEAD_MIN)} до отключения, напишу, когда ДТЭК изменит график"
-                        + (" и когда по графику включат свет." if NOTIFY_ON else ".")
-                        + (f" Каждое утро в {MORNING_TIME} — сводка: свет и погода на день."
-                           if MORNING_TIME.lower() not in ("off", "no", "нет", "0", "false") else ""))
-            msgs.append(f"{head}\n{addr_line(a, st)}{where}\n\n{full_schedule(aid, state, today)}{upd_line}"
-                        + ("" if st.get("init") else "\n\n" + HELP))
-            st["init"] = True
-        else:
-            for d, old, slots in changes:
-                if old is None:
-                    head = "📅 <b>График на завтра</b>" if d == today + dt.timedelta(days=1) else "📅 <b>Новый график</b>"
-                    tail = ""
-                else:
-                    head = "🔄 <b>Изменился график</b>"
-                    tail = f"\n<i>было: {short_day(old)}</i>"
-                msgs.append(f"{head}\n{addr_line(a, st)}\n\n{fmt_day(slots, d, today)}{tail}{upd_line}")
-
-        if "sub_type" in h:  # текущее отключение по адресу (в т.ч. аварийное, которого нет в графике)
-            sig = "|".join([h["sub_type"], h["start"], h["end"]]) if h["sub_type"] else ""
-            prev = st.get("home", "")
-            if sig != prev:
-                if sig and is_unscheduled(h["sub_type"]):
-                    when = " ".join(x for x in (f"с {h['start']}" if h["start"] else "",
-                                                f"до {h['end']}" if h["end"] else "") if x)
-                    msgs.append(f"⚡ <b>{html.escape(h['sub_type'])}</b>\n{addr_line(a, st)}"
-                                + (f"\n{html.escape(when)} (ориентировочно)" if when else ""))
-                elif not sig and prev and is_unscheduled(prev.split("|")[0]):
-                    msgs.append(f"💡 ДТЭК больше не показывает внеплановое отключение по адресу.\n{addr_line(a, st)}")
-                st["home"] = sig
-
-    # чистим старое
-    keep_from = (today - dt.timedelta(days=1)).isoformat()
-    for sched in state["sched"].values():
-        for d in [d for d in sched if d < keep_from]:
-            del sched[d]
-    return msgs
+def current_off(state, group, t):
+    return next((x for x in timeline(state["gsched"].get(group, {})) if x[2] == "0" and x[0] <= t < x[1]), None)
 
 
-def pending_reminders(addresses, state, t: dt.datetime) -> list:
-    out = []
-    for a in addresses:
-        for s, e, k in timeline(state["sched"].get(a["id"], {})):
-            key = f"{a['id']}|{s.isoformat()}"
-            if k != "0" or e <= t or key in state["reminded"]:
-                continue
-            out.append((s - dt.timedelta(minutes=LEAD_MIN), s, e, a, key))
-    return sorted(out, key=lambda x: x[0])
-
-
-def reminder_text(a, st, s, e, t) -> str:
+def reminder_text(line, s, e, t) -> str:
     mins = (s - t).total_seconds() / 60
-    rng = f"{s:%H:%M}–{fmt_end(e, s.date())}"
-    if mins >= 1:
-        head = f"⏰ <b>Через {fmt_dur(mins)} отключение света</b>"
-    else:
-        head = "🔴 <b>Сейчас по графику нет света</b>"
-    return (f"{head}\n{addr_line(a, st)}\n🔴 {rng} · {fmt_dur((e - s).total_seconds() / 60)}\n"
+    head = f"⏰ <b>Через {fmt_dur(mins)} отключение света</b>" if mins >= 1 else "🔴 <b>Сейчас по графику нет света</b>"
+    return (f"{head}\n{line}\n🔴 {s:%H:%M}–{fmt_end(e, s.date())} · {fmt_dur((e - s).total_seconds() / 60)}\n"
             f"💡 По графику свет вернётся в {fmt_end(e, s.date())}")
 
 
-NOTIFY_ON = env("NOTIFY_POWER_ON", "1").lower() not in ("0", "off", "no", "false", "нет")
-ON_GRACE = dt.timedelta(minutes=60)  # если GitHub запустил бота с опозданием — всё равно сообщить
-
-
-def pending_power_on(addresses, state, t: dt.datetime) -> list:
-    """Концы отключений по графику → сообщение «свет включили»."""
-    if not NOTIFY_ON:
-        return []
-    out = []
-    for a in addresses:
-        sched = state["sched"].get(a["id"], {})
-        if not sched:
-            continue
-        last = dt.date.fromisoformat(max(sched)) + dt.timedelta(days=1)
-        horizon = dt.datetime(last.year, last.month, last.day, tzinfo=TZ)  # дальше графика ещё нет
-        tl = timeline(sched)
-        for idx, (s, e, k) in enumerate(tl):
-            key = f"{a['id']}|on|{e.isoformat()}"
-            if k != "0" or key in state["reminded"] or e < t - ON_GRACE or e >= horizon:
-                continue
-            nxt = tl[idx + 1] if idx + 1 < len(tl) else None
-            out.append((e, s, nxt, a, key, tl))
-    return sorted(out, key=lambda x: x[0])
-
-
-def power_on_text(a, st, s, e, nxt, tl, t) -> str:
-    lines = [f"💡 <b>Свет включили</b> — по графику в {e:%H:%M}", addr_line(a, st),
+def power_on_text(state, line, group, s, e, tl, idx, addrs, t) -> str:
+    lines = [f"💡 <b>Свет включили</b> — по графику в {e:%H:%M}", line,
              f"Без света было {fmt_dur((e - s).total_seconds() / 60)} ({s:%H:%M}–{fmt_end(e, s.date())})"]
+    nxt = tl[idx + 1] if idx + 1 < len(tl) else None
     if nxt and nxt[2] == "?" and nxt[0] == e:
         lines.append(f"🟡 Но до {fmt_end(nxt[1], e.date())} возможно отключение")
     later = next((x for x in tl if x[2] == "0" and x[0] >= e), None)
-    if later:
-        lines.append(f"Следующее отключение: {rel_day(later[0].date(), t.date())} "
-                     f"{later[0]:%H:%M}–{fmt_end(later[1], later[0].date())}")
-    else:
-        lines.append("Дальше отключений в графике нет")
-    if st.get("home") and is_unscheduled(st["home"].split("|")[0]):
-        lines.append(f"⚠️ Но ДТЭК показывает по адресу: {html.escape(st['home'].split('|')[0])}")
+    lines.append(f"Следующее отключение: {rel_day(later[0].date(), t.date())} {later[0]:%H:%M}–"
+                 f"{fmt_end(later[1], later[0].date())}" if later else "Дальше отключений в графике нет")
+    for aid in addrs:
+        home = state["addrs"].get(aid, {}).get("home", "")
+        if home and is_unscheduled(home.split("|")[0]):
+            lines.append(f"⚠️ Но ДТЭК показывает по адресу: {html.escape(home.split('|')[0])}")
     return "\n".join(lines)
 
 
-def send_reminders(addresses, state, out: Outbox) -> None:
-    deadline = time.time() + SLEEP_WINDOW
-    if not state.get("on_init"):  # не сообщать задним числом об уже прошедших отключениях
-        for e, *_, key, _tl in pending_power_on(addresses, state, now()):
-            if e <= now():
-                state["reminded"][key] = now().isoformat()
-        state["on_init"] = True
-    while True:
-        t = now()
-        md = morning_due(state, t)
-        if md and md <= t:
-            if out.send(morning_text(addresses, state, t)):
-                state["morning_sent"] = t.date().isoformat()
-            md = None
-        ons = pending_power_on(addresses, state, t)
-        for e, s, nxt, a, key, tl in [x for x in ons if x[0] <= t]:
-            if out.send(power_on_text(a, state["addr"].get(a["id"], {}), s, e, nxt, tl, t), quiet_at_night=True):
-                state["reminded"][key] = t.isoformat()
-        rem = pending_reminders(addresses, state, t)
-        for due, s, e, a, key in [r for r in rem if r[0] <= t]:
-            if out.send(reminder_text(a, state["addr"].get(a["id"], {}), s, e, t), quiet_at_night=True):
-                state["reminded"][key] = t.isoformat()
-        save_state(state)
-        events = ([r[0] for r in rem if r[0] > t] + [x[0] for x in ons if x[0] > t]
-                  + ([md] if md else []))
-        if not events or NOW_OVERRIDE:
-            break
-        wait = (min(events) - t).total_seconds()
-        if time.time() + wait > deadline:
-            break
-        log(f"жду {int(wait)} с до следующего сообщения")
-        time.sleep(wait + 1)
-    cutoff = now() - dt.timedelta(days=2)
-    for key in [k for k in state["reminded"] if dt.datetime.fromisoformat(k.rsplit("|", 1)[1]) < cutoff]:
-        del state["reminded"][key]
-
-
-def status_text(addresses, state, t: dt.datetime) -> str:
+def status_text(state, uid, t) -> str:
     lines = ["📊 <b>Статус</b>"]
     if state.get("last_ok"):
-        lo = dt.datetime.fromisoformat(state["last_ok"])
-        lines.append(f"Проверка графика: {lo:%d.%m %H:%M} ({state.get('last_source', '')})")
+        lines.append(f"Проверка графика: {dt.datetime.fromisoformat(state['last_ok']):%d.%m %H:%M}")
     if state.get("fail"):
         lines.append(f"⚠️ Последние {state['fail']} попыток получить график не удались")
     if state.get("last_update"):
         lines.append(f"ДТЭК обновил график: {html.escape(state['last_update'])}")
-    for a in addresses:
-        st = state["addr"].get(a["id"], {})
-        lines.append("")
-        lines.append(addr_line(a, st))
-        tl = [x for x in timeline(state["sched"].get(a["id"], {})) if x[2] == "0" and x[1] > t]
+    for g, info in user_groups(state, uid).items():
+        lines += ["", group_line(g, info["labels"])]
+        tl = [x for x in timeline(state["gsched"].get(g, {})) if x[2] == "0" and x[1] > t]
         cur = next((x for x in tl if x[0] <= t < x[1]), None)
-        if cur:
-            lines.append(f"Сейчас: 🔴 по графику света нет до {fmt_end(cur[1], t.date())}")
-        else:
-            lines.append("Сейчас: 🟢 по графику свет есть")
+        lines.append(f"Сейчас: 🔴 по графику света нет до {fmt_end(cur[1], t.date())}" if cur
+                     else "Сейчас: 🟢 по графику свет есть")
         nxt = next((x for x in tl if x[0] > t), None)
         if nxt:
             lines.append(f"Следующее отключение: {rel_day(nxt[0].date(), t.date())} "
                          f"{nxt[0]:%H:%M}–{fmt_end(nxt[1], nxt[0].date())}")
         elif not cur:
             lines.append("Отключений в известном графике больше нет")
-        if st.get("home") and is_unscheduled(st["home"].split("|")[0]):
-            lines.append(f"⚡ {html.escape(st['home'].replace('|', ' '))}")
+        for aid in info["addrs"]:
+            home = state["addrs"].get(aid, {}).get("home", "")
+            if home and is_unscheduled(home.split("|")[0]):
+                lines.append(f"⚡ {html.escape(home.replace('|', ' '))}")
+    if len(lines) <= 4 and not user_groups(state, uid):
+        lines += ["", HOW_TO]
     return "\n".join(lines)
 
 
-HELP = ("Команды: /today — свет сегодня, /tomorrow — завтра, /status — что сейчас, "
-        "/weather — погода, /morning — утренняя сводка, /stop — отписаться.")
+def day_text(state, uid, day: dt.date, today: dt.date) -> str:
+    parts = [f"{group_line(g, info['labels'])}\n{fmt_day(state['gsched'].get(g, {}).get(day.isoformat()), day, today)}"
+             for g, info in user_groups(state, uid).items()]
+    return "\n\n".join(parts) or HOW_TO
 
 
-def welcome_text(addresses, state, today: dt.date) -> str:
-    on = " и когда по графику включат свет" if NOTIFY_ON else ""
-    lines = ["✅ <b>Ты подключен(а) к свет-боту</b>",
-             f"Предупреждаю за {fmt_dur(LEAD_MIN)} до отключения, пишу когда ДТЭК меняет график{on}."]
-    if MORNING_TIME.lower() not in ("off", "no", "нет", "0", "false"):
-        lines[-1] += f" Каждое утро в {MORNING_TIME} — свет и погода на день."
-    for a in addresses:
-        lines += ["", addr_line(a, state["addr"].get(a["id"], {})), full_schedule(a["id"], state, today)]
-    return "\n".join(lines + ["", HELP])
+def morning_text(state, uid, t: dt.datetime) -> str:
+    today = t.date()
+    out = [f"☀️ <b>Доброе утро!</b> {WD_FULL[today.weekday()]}, {today.day} {MONTHS[today.month - 1]}"]
+    for g, info in user_groups(state, uid).items():
+        head = "💡 <b>Свет</b> · " + (html.escape("; ".join(info["labels"])) + " · " if info["labels"] else "") \
+               + f"очередь {show_group(g)}"
+        slots = state["gsched"].get(g, {}).get(today.isoformat())
+        body = fmt_day(slots, today, today, title=False)
+        cur = current_off(state, g, t)
+        if cur:
+            body = f"Сейчас света нет до {fmt_end(cur[1], today)}\n" + body
+        for aid in info["addrs"]:
+            home = state["addrs"].get(aid, {}).get("home", "")
+            if home and is_unscheduled(home.split("|")[0]):
+                body += f"\n⚡ {html.escape(home.replace('|', ' '))}"
+        out.append(f"{head}\n{body}")
+    out.append(weather_text(state, user_city(state, uid), today, from_hour=t.hour))
+    return "\n\n".join(out)
 
 
-def handle_commands(updates, addresses, state, out: Outbox, skip_start: set) -> None:
-    t = now()
-    for u in updates:
-        msg = u.get("message") or {}
-        cid = (msg.get("chat") or {}).get("id")
-        if cid not in state.get("chats", []):
-            continue
-        text = (msg.get("text") or "").strip().lower()
-        cmd = text.split()[0].split("@")[0] if text else ""
-        if cmd in ("/today", "сегодня", "/сегодня", "сьогодні"):
-            day = t.date()
-        elif cmd in ("/tomorrow", "завтра", "/завтра"):
-            day = t.date() + dt.timedelta(days=1)
-        elif cmd in ("/status", "статус", "/help", "/start"):
-            if not (cmd == "/start" and cid in skip_start):
-                out.send_to(cid, status_text(addresses, state, t))
-            continue
-        elif cmd in ("/weather", "погода", "/погода"):
-            out.send_to(cid, weather_text(addresses, state, t.date(), from_hour=t.hour))
-            continue
-        elif cmd in ("/morning", "утро", "сводка"):
-            out.send_to(cid, morning_text(addresses, state, t))
-            continue
+# ==========================================================================
+# Обработка сообщений пользователей
+# ==========================================================================
+
+class Ctx:
+    def __init__(self, state, tg, out, dtek):
+        self.state, self.tg, self.out, self.dtek = state, tg, out, dtek
+        self.prompted = set()  # кому в этом запуске уже объяснили, как добавить адрес
+
+
+def ensure_group(ctx, group: str) -> None:
+    if group not in ctx.state["gsched"] and ctx.dtek.fact is not None:
+        ctx.state["gsched"][group] = group_days(ctx.dtek.fact, group, now().date())
+
+
+def add_subscription(ctx, uid: str, text: str, from_pending: bool = False) -> None:
+    st, out, u = ctx.state, ctx.out, ctx.state["users"][uid]
+    p = parse_user_text(text)
+    if p is None or p[0] == "need_house":
+        out.send_to(uid, ("Не хватает номера дома. " if p else "Не понял 🙂 ") + HOW_TO)
+        return
+    if p[0] == "ask_sub":
+        out.send_to(uid, f"Уточни подгруппу: <b>{p[1]}.1</b> или <b>{p[1]}.2</b>?")
+        return
+    if len(u["subs"]) >= MAX_SUBS:
+        out.send_to(uid, f"Можно до {MAX_SUBS} адресов. Удали лишний в /my.")
+        return
+    today, t = now().date(), now()
+    if p[0] == "group":
+        g = p[1]
+        if any(s.get("group") == g for s in u["subs"]):
+            out.send_to(uid, f"Очередь {show_group(g)} уже есть в /my.")
+            return
+        u["subs"].append({"group": g, "since": t.isoformat()})
+        ctx.dtek.ready()
+        ensure_group(ctx, g)
+        out.send_to(uid, f"✅ <b>Подписал на очередь {show_group(g)}</b>\n\n{schedule_block(st, g, today)}\n\n"
+                         f"{features_text()}\n\nЕщё адрес — просто пришли его. /my — список · /help — команды")
+        return
+    _, city, street, house = p
+    try:
+        if not ctx.dtek.ready() or not ctx.dtek.src:
+            raise SourceError(ctx.dtek.err or "сайт ДТЭК недоступен")
+        res = resolve_text(ctx.dtek, city, street, house)
+        info = house_info(ctx.dtek.houses(res["city"], res["street"])[res["house"]])
+    except AddressError as e:
+        out.send_to(uid, f"🤔 {html.escape(str(e))}\n\n{HOW_TO}")
+        return
+    except SourceError:
+        if not from_pending:
+            u.setdefault("pending", []).append(text)
+            out.send_to(uid, "Сайт ДТЭК сейчас не отвечает. Адрес запомнил — проверю при следующей попытке и напишу.")
+        return
+    aid = addr_id(res)
+    if any(s.get("addr") == aid for s in u["subs"]):
+        out.send_to(uid, f"Этот адрес уже есть: {html.escape(addr_label(res))}. /my — список")
+        return
+    g = info["groups"][0] if info["groups"] else None
+    sig = "|".join([info["sub_type"], info["start"], info["end"]]) if info["sub_type"] else ""
+    st["addrs"][aid] = dict(res, group=g, home=sig)
+    u["subs"].append({"addr": aid, "since": t.isoformat()})
+    label = html.escape(addr_label(st["addrs"][aid]))
+    if not g:
+        out.send_to(uid, f"✅ Добавил <b>{label}</b>.\nДТЭК не относит этот дом ни к одной очереди — по графику "
+                         "его не отключают. Если появится внеплановое отключение, сообщу.")
+        return
+    ensure_group(ctx, g)
+    msg = f"✅ <b>Готово!</b> {label} → очередь <b>{show_group(g)}</b>\n\n"
+    cur = current_off(st, g, t)
+    if cur:
+        msg += f"🔴 Сейчас по графику света нет до {fmt_end(cur[1], t.date())}\n\n"
+    if sig and is_unscheduled(info["sub_type"]):
+        msg += f"⚡ {html.escape(sig.replace('|', ' '))}\n\n"
+    msg += f"{schedule_block(st, g, today)}\n\n{features_text()}\n\nЕщё адрес — просто пришли его. /my — список · /help — команды"
+    out.send_to(uid, msg)
+
+
+def handle_update(ctx, upd: dict) -> None:
+    st, out = ctx.state, ctx.out
+    msg = upd.get("message") or {}
+    chat = msg.get("chat") or {}
+    if chat.get("type") != "private" or not chat.get("id"):
+        return
+    uid, text = str(chat["id"]), (msg.get("text") or "").strip()
+    if not text:
+        return
+    is_new = uid not in st["users"]
+    if is_new:
+        st["users"][uid] = {"name": person_name(chat), "subs": [], "joined": now().isoformat()}
+        if not st.get("owner"):
+            st["owner"] = uid
         else:
-            out.send_to(cid, HELP)
+            out.owner(f"👤 К свет-боту подключился(ась): {html.escape(person_name(chat))}")
+        log("новый пользователь")
+    low = text.lower()
+    cmd = low.split()[0].split("@")[0] if low.startswith("/") else ""
+    t = now()
+    needs_subs = cmd in ("/today", "/tomorrow", "/status", "/morning", "/my", "/list") or cmd.startswith("/del")
+    if needs_subs and not st["users"][uid]["subs"]:
+        if uid not in ctx.prompted:
+            out.send_to(uid, "У тебя пока нет адресов. " + HOW_TO)
+            ctx.prompted.add(uid)
+        return
+    if cmd == "/start":
+        if uid in ctx.prompted and not st["users"][uid]["subs"]:
+            return
+        out.send_to(uid, welcome_text(st, uid))
+        ctx.prompted.add(uid)
+    elif cmd in ("/help",):
+        out.send_to(uid, HELP)
+    elif cmd in ("/my", "/list"):
+        out.send_to(uid, my_text(st, uid))
+    elif cmd.startswith("/del"):
+        num = cmd[4:] or (low.split()[1] if len(low.split()) > 1 else "")
+        subs = st["users"][uid]["subs"]
+        if num.isdigit() and 1 <= int(num) <= len(subs):
+            gone = subs.pop(int(num) - 1)
+            out.send_to(uid, f"Удалил: {html.escape(sub_label(st, gone))}.\n\n{my_text(st, uid)}")
+        else:
+            out.send_to(uid, my_text(st, uid))
+    elif cmd == "/stop":
+        st["users"].pop(uid, None)
+        out.send_to(uid, "Отписал от всех уведомлений. Чтобы вернуться — нажми /start.")
+    elif cmd in ("/today",):
+        out.send_to(uid, day_text(st, uid, t.date(), t.date()))
+    elif cmd in ("/tomorrow",):
+        out.send_to(uid, day_text(st, uid, t.date() + dt.timedelta(days=1), t.date()))
+    elif cmd in ("/status",):
+        out.send_to(uid, status_text(st, uid, t))
+    elif cmd in ("/weather",):
+        out.send_to(uid, weather_text(st, user_city(st, uid), t.date(), from_hour=t.hour))
+    elif cmd in ("/morning",):
+        out.send_to(uid, morning_text(st, uid, t))
+    elif cmd:
+        out.send_to(uid, HELP)
+    elif low in ("сегодня", "сьогодні"):
+        out.send_to(uid, day_text(st, uid, t.date(), t.date()))
+    elif low == "завтра":
+        out.send_to(uid, day_text(st, uid, t.date() + dt.timedelta(days=1), t.date()))
+    elif low in ("погода",):
+        out.send_to(uid, weather_text(st, user_city(st, uid), t.date(), from_hour=t.hour))
+    else:
+        add_subscription(ctx, uid, text)
+
+
+# ==========================================================================
+# Изменения на сайте → уведомления
+# ==========================================================================
+
+def handle_batch(ctx, updates: list) -> None:
+    """Одинаковые сообщения подряд (пять /start) — один ответ."""
+    seen = set()
+    for u in updates:
+        m = u.get("message") or {}
+        key = ((m.get("chat") or {}).get("id"), (m.get("text") or "").strip().lower())
+        if key in seen:
             continue
-        parts = []
-        for a in addresses:
-            st = state["addr"].get(a["id"], {})
-            slots = state["sched"].get(a["id"], {}).get(day.isoformat())
-            parts.append(f"{addr_line(a, st)}\n{fmt_day(slots, day, t.date())}"
-                         if slots or day == t.date() else
-                         f"{addr_line(a, st)}\n<b>{day_title(day, t.date())}</b>\nДТЭК ещё не опубликовал график")
-        out.send_to(cid, "\n\n".join(parts))
+        seen.add(key)
+        handle_update(ctx, u)
 
 
-# --------------------------------------------------------------------------
+def used_groups(state) -> set:
+    return {g for uid in state["users"] for g in user_groups(state, uid)}
 
-def config_error(text: str) -> int:
-    # Ошибка настройки: при ручном запуске — красный крестик в Actions,
-    # по расписанию — тихо (иначе GitHub шлёт письмо каждые 10 минут).
-    log(text)
-    return 2 if env("GITHUB_EVENT_NAME") in ("", "workflow_dispatch") else 0
 
+def refresh_addresses(ctx) -> None:
+    """Очередь дома и внеплановые отключения по каждому адресу подписчиков."""
+    st, out = ctx.state, ctx.out
+    used = {s["addr"] for u in st["users"].values() for s in u.get("subs", []) if "addr" in s}
+    for aid in sorted(used):
+        a = st["addrs"].get(aid)
+        if not a:
+            continue
+        try:
+            rec = ctx.dtek.houses(a["city"], a["street"]).get(a["house"])
+        except SourceError as e:
+            log(f"дома: {e}")
+            return
+        if rec is None:
+            continue
+        info = house_info(rec)
+        newg = info["groups"][0] if info["groups"] else None
+        if newg and a.get("group") and newg != a["group"]:
+            old, a["group"] = a["group"], newg
+            ensure_group(ctx, newg)
+            for uid in addr_users(st, aid):
+                out.send_to(uid, f"🔀 <b>Очередь изменилась: {show_group(old)} → {show_group(newg)}</b>\n"
+                                 f"🏠 {html.escape(addr_label(a))}\n\n{schedule_block(st, newg, now().date())}")
+        elif newg:
+            a["group"] = newg
+        sig = "|".join([info["sub_type"], info["start"], info["end"]]) if info["sub_type"] else ""
+        prev = a.get("home", "")
+        if sig != prev:
+            text = None
+            if sig and is_unscheduled(info["sub_type"]):
+                when = " ".join(x for x in (f"с {info['start']}" if info["start"] else "",
+                                            f"до {info['end']}" if info["end"] else "") if x)
+                text = (f"⚡ <b>{html.escape(info['sub_type'])}</b>\n🏠 {html.escape(addr_label(a))}"
+                        + (f"\n{html.escape(when)} (ориентировочно)" if when else ""))
+            elif not sig and prev and is_unscheduled(prev.split("|")[0]):
+                text = f"💡 ДТЭК больше не показывает внеплановое отключение.\n🏠 {html.escape(addr_label(a))}"
+            if text:
+                for uid in addr_users(st, aid):
+                    out.send_to(uid, text)
+            a["home"] = sig
+    for aid in [k for k in st["addrs"] if k not in used]:
+        del st["addrs"][aid]
+
+
+def refresh_schedules(ctx) -> None:
+    st, out, fact = ctx.state, ctx.out, ctx.dtek.fact
+    today = now().date()
+    upd = str(fact.get("update") or "").strip()
+    upd_line = f"\n<i>ДТЭК обновил: {html.escape(upd)}</i>" if upd else ""
+    groups = used_groups(st)
+    for g in sorted(groups):
+        new_days = group_days(fact, g, today)
+        if g not in st["gsched"]:
+            st["gsched"][g] = new_days
+            continue
+        sched = st["gsched"][g]
+        for d_iso, slots in sorted(new_days.items()):
+            old = sched.get(d_iso)
+            sched[d_iso] = slots
+            if old == slots:
+                continue
+            d = dt.date.fromisoformat(d_iso)
+            if old is None:
+                head = "📅 <b>График на завтра</b>" if d == today + dt.timedelta(days=1) else "📅 <b>Новый график</b>"
+                tail = ""
+            else:
+                head, tail = "🔄 <b>Изменился график</b>", f"\n<i>было: {short_day(old)}</i>"
+            for uid, info in subscribers(st, g).items():
+                out.send_to(uid, f"{head}\n{group_line(g, info['labels'])}\n\n{fmt_day(slots, d, today)}{tail}{upd_line}")
+    keep_from = (today - dt.timedelta(days=1)).isoformat()
+    for g in list(st["gsched"]):
+        if g not in groups:
+            del st["gsched"][g]
+            continue
+        for d in [d for d in st["gsched"][g] if d < keep_from]:
+            del st["gsched"][g][d]
+
+
+def retry_pending(ctx) -> None:
+    for uid, u in list(ctx.state["users"].items()):
+        for text in u.pop("pending", []):
+            add_subscription(ctx, uid, text, from_pending=True)
+
+
+# ==========================================================================
+# События по времени: напоминания, «свет включили», утренняя сводка
+# ==========================================================================
+
+def morning_due(u: dict, t: dt.datetime):
+    if MORNING_TIME.lower() in OFF_WORDS or not u.get("subs"):
+        return None
+    try:
+        hh, mm = (int(x) for x in MORNING_TIME.split(":"))
+    except ValueError:
+        return None
+    due = t.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    if u.get("morning_sent") == t.date().isoformat() or t > due + dt.timedelta(hours=3):
+        return None
+    if u.get("joined") and dt.datetime.fromisoformat(u["joined"]) > due:  # подписался позже — с завтра
+        return None
+    return due
+
+
+def pending_events(state, t: dt.datetime) -> list:
+    ev, rem = [], state["reminded"]
+    for g, sched in state["gsched"].items():
+        subs = subscribers(state, g)
+        if not subs or not sched:
+            continue
+        last = dt.date.fromisoformat(max(sched)) + dt.timedelta(days=1)
+        horizon = dt.datetime(last.year, last.month, last.day, tzinfo=TZ)  # дальше графика ещё нет
+        tl = timeline(sched)
+        for idx, (s, e, k) in enumerate(tl):
+            if k != "0":
+                continue
+            for uid, info in subs.items():
+                key = f"{uid}|{g}|rem|{s.isoformat()}"
+                if s > info["since"] and e > t and key not in rem:
+                    ev.append((s - dt.timedelta(minutes=LEAD_MIN), "rem", uid, g, key, (s, e, info)))
+                key = f"{uid}|{g}|on|{e.isoformat()}"
+                if NOTIFY_ON and e > info["since"] and e >= t - ON_GRACE and e < horizon and key not in rem:
+                    ev.append((e, "on", uid, g, key, (s, e, tl, idx, info)))
+    for uid, u in state["users"].items():
+        md = morning_due(u, t)
+        if md:
+            ev.append((md, "morning", uid, None, None, None))
+    return sorted(ev, key=lambda x: x[0])
+
+
+def send_due(ctx, t: dt.datetime) -> list:
+    st, out = ctx.state, ctx.out
+    evs = pending_events(st, t)
+    for when, kind, uid, g, key, data in [e for e in evs if e[0] <= t]:
+        if kind == "morning":
+            if out.send_to(uid, morning_text(st, uid, t)):
+                st["users"][uid]["morning_sent"] = t.date().isoformat()
+        elif kind == "rem":
+            s, e, info = data
+            if out.send_to(uid, reminder_text(group_line(g, info["labels"]), s, e, t), quiet_at_night=True):
+                st["reminded"][key] = t.isoformat()
+        elif kind == "on":
+            s, e, tl, idx, info = data
+            text = power_on_text(st, group_line(g, info["labels"]), g, s, e, tl, idx, info["addrs"], t)
+            if out.send_to(uid, text, quiet_at_night=True):
+                st["reminded"][key] = t.isoformat()
+    return [e for e in evs if e[0] > t]
+
+
+def event_loop(ctx, had_messages: bool) -> None:
+    """Шлёт события вовремя; пока ждёт — принимает сообщения и отвечает сразу."""
+    st = ctx.state
+    start = time.time()
+    hard = start + SLEEP_WINDOW
+    linger = min(hard, start + LINGER) if had_messages else 0
+    while True:
+        t = now()
+        later = send_due(ctx, t)
+        save_state(st)
+        if NOW_OVERRIDE:
+            break
+        wake = time.time() + (later[0][0] - t).total_seconds() if later else None
+        until = min(hard, max(linger, wake if wake and wake <= hard else 0))
+        left = until - time.time()
+        if left <= 0:
+            break
+        if ctx.tg:
+            t0 = time.time()
+            ups = get_updates(ctx.tg, st, int(max(1, min(25, left))))
+            if not ups and time.time() - t0 < 1:  # Telegram ответил ошибкой сразу — не долбим
+                time.sleep(min(left, 5))
+            handle_batch(ctx, ups)
+            if ups:
+                linger = min(hard, time.time() + LINGER)
+                save_state(st)
+        else:
+            time.sleep(min(left, 60) + 0.5)
+    cutoff = now() - dt.timedelta(days=2)
+    for key in [k for k in st["reminded"] if dt.datetime.fromisoformat(k.rsplit("|", 1)[1]) < cutoff]:
+        del st["reminded"][key]
+
+
+# ==========================================================================
 
 def run_once() -> int:
     token = env("TELEGRAM_BOT_TOKEN")
     if not token and not DRY_RUN:
-        return config_error("Нет секрета TELEGRAM_BOT_TOKEN (Settings → Secrets and variables → Actions)")
-    addresses = parse_addresses(env("ADDRESSES"))
-    if not addresses:
-        return config_error("Нет секрета ADDRESSES, например «Дом; Лиманка; Перлинна; 1а»")
+        log("Нет секрета TELEGRAM_BOT_TOKEN (Settings → Secrets and variables → Actions)")
+        return 2 if env("GITHUB_EVENT_NAME") in ("", "workflow_dispatch") else 0
     state = load_state()
+    old = dict(state)
+    migrated = migrate(state)
+    if migrated:
+        migrate_reminded(old.get("reminded", {}), state, migrated,
+                         {oid: st.get("group") for oid, st in old.get("addr", {}).items() if st.get("group")})
+    base_state(state)
     tg = Telegram(token) if token else None
-    updates = get_updates(tg, state)
-    new_subs = resolve_chats(state, updates)
-    if not state["chats"] and not DRY_RUN:
-        log("Не знаю, кому писать: открой своего бота в Telegram и нажми Start, потом перезапусти.")
-        save_state(state)
-        return 0
-    if tg and state.get("commands_set") != 3 and not DRY_RUN:
-        try:
-            tg.call("setMyCommands", commands=[
-                {"command": "today", "description": "Свет: график на сегодня"},
-                {"command": "tomorrow", "description": "Свет: график на завтра"},
-                {"command": "status", "description": "Что сейчас со светом"},
-                {"command": "weather", "description": "Погода на сегодня"},
-                {"command": "morning", "description": "Утренняя сводка: свет + погода"},
-                {"command": "stop", "description": "Отписаться от уведомлений"}])
-            state["commands_set"] = 3
-        except Exception as e:
-            log(f"setMyCommands: {e}")
     out = Outbox(tg, state)
-
-    fact, homes, src, err = fetch_all(addresses, state)
-    today = now().date()
-    first_time = any(not state["addr"].get(a["id"], {}).get("init") for a in addresses)
-    if fact is None:
-        state["fail"] = state.get("fail", 0) + 1
-        log(f"график не получен ({state['fail']} раз подряд)")
-        if state["fail"] == FAIL_ALERT_AFTER:
-            out.send("⚠️ <b>Не получается достать график с сайта ДТЭК</b> "
-                     f"(уже {state['fail']} проверок подряд).\n"
-                     "Напоминания идут по последнему известному графику. "
-                     "Проверь график вручную: dtek-oem.com.ua/ua/shutdowns\n"
-                     f"<i>{html.escape(err or '')[:300]}</i>")
-    else:
-        if state.get("fail", 0) >= FAIL_ALERT_AFTER:
-            out.send("✅ Снова получаю график ДТЭК.")
-        state["fail"] = 0
-        state["last_ok"] = now().isoformat()
-        state["last_source"] = src
-        state["last_update"] = str(fact.get("update") or "")
-        for m in process(fact, homes, addresses, state, today):
-            out.send(m)
-        log(f"ок: {src}; очереди: "
-            + ", ".join(show_group(state['addr'].get(a['id'], {}).get('group') or '?') for a in addresses))
-    save_state(state)
-    owner = state["chats"][0] if state["chats"] else None
-    for cid, name in new_subs:
-        if name is None:
-            out.send_to(cid, "Отписал(а). Чтобы снова получать уведомления — нажми /start.")
-            continue
-        if not first_time:  # при первом запуске приветствие уже ушло всем
-            out.send_to(cid, welcome_text(addresses, state, today))
-        if owner and cid != owner:
-            out.send_to(owner, f"👤 К свет-боту подключился(ась): {html.escape(name)}")
-    handle_commands(updates, addresses, state, out,
-                    skip_start={c for c, n in new_subs} if not first_time else set(state["chats"]))
-    if env("MORNING_NOW").lower() == "true":  # кнопка в Actions: прислать сводку сейчас
-        out.send(morning_text(addresses, state, now()))
-    send_reminders(addresses, state, out)
-    save_state(state)
+    dtek = Dtek()
+    ctx = Ctx(state, tg, out, dtek)
+    try:
+        if tg and state.get("commands_set") != 4 and not DRY_RUN:
+            try:
+                tg.call("setMyCommands", commands=[
+                    {"command": "today", "description": "Свет: график на сегодня"},
+                    {"command": "tomorrow", "description": "Свет: график на завтра"},
+                    {"command": "status", "description": "Что сейчас со светом"},
+                    {"command": "weather", "description": "Погода на сегодня"},
+                    {"command": "morning", "description": "Утренняя сводка: свет и погода"},
+                    {"command": "my", "description": "Мои адреса и очереди"},
+                    {"command": "stop", "description": "Отписаться от уведомлений"}])
+                state["commands_set"] = 4
+            except Exception as e:
+                log(f"setMyCommands: {e}")
+        for uid in migrated:
+            out.send_to(uid, "🆕 <b>Обновление свет-бота</b>\nТеперь адреса задаются прямо здесь: пришли адрес "
+                             "(«Лиманка, Перлинна, 1а») или очередь («5.1»), и я буду присылать уведомления по нему. "
+                             "Подключать можно друзей — каждый пишет свой адрес.\n\n" + my_text(state, uid)
+                             + "\n\n" + HELP)
+        updates = get_updates(tg, state)
+        if not state["users"] and not updates:
+            log("пока никто не подписан")
+            return 0
+        if dtek.ready():
+            if state.get("fail", 0) >= FAIL_ALERT_AFTER:
+                out.owner("✅ Снова получаю график ДТЭК.")
+            state.update(fail=0, last_ok=now().isoformat(), last_source=dtek.name,
+                         last_update=str(dtek.fact.get("update") or ""))
+            if dtek.src:
+                refresh_addresses(ctx)
+            refresh_schedules(ctx)
+            retry_pending(ctx)
+            log(f"ок: {dtek.name}; пользователей: {len(state['users'])}; очереди: "
+                + ", ".join(show_group(g) for g in sorted(used_groups(state))))
+        else:
+            state["fail"] = state.get("fail", 0) + 1
+            log(f"график не получен ({state['fail']} раз подряд)")
+            if state["fail"] == FAIL_ALERT_AFTER:
+                out.owner("⚠️ <b>Не получается достать график с сайта ДТЭК</b> "
+                          f"(уже {state['fail']} проверок подряд).\nНапоминания идут по последнему известному "
+                          "графику. Проверь вручную: dtek-oem.com.ua/ua/shutdowns\n"
+                          f"<i>{html.escape(dtek.err or '')[:300]}</i>")
+        save_state(state)
+        handle_batch(ctx, updates)
+        if env("MORNING_NOW").lower() == "true":  # кнопка в Actions: прислать сводку сейчас
+            for uid, u in state["users"].items():
+                if u.get("subs"):
+                    out.send_to(uid, morning_text(state, uid, now()))
+        event_loop(ctx, had_messages=bool(updates))
+    finally:
+        dtek.close()
+        save_state(state)
     return 0
 
 
@@ -1251,7 +1477,7 @@ def main() -> int:
             run_once()
         except Exception:
             traceback.print_exc()
-        time.sleep(max(30, args.interval - (time.time() - started)))
+        time.sleep(max(5, args.interval - (time.time() - started)))
 
 
 if __name__ == "__main__":
