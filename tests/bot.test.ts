@@ -32,7 +32,7 @@ globalThis.fetch = (async (input: any, init: any = {}) => {
     if (url.endsWith("/sendMessage")) SENT.push({ uid: String(p.chat_id), text: p.text, silent: !!p.disable_notification, markup: p.reply_markup });
     if (url.endsWith("/sendPhoto") || url.endsWith("/sendMediaGroup")) {
       assert.ok(files.length >= 1, "картинка должна прийти файлом");
-      SENT.push({ uid: String(p.chat_id), text: p.caption || "", silent: p.disable_notification === "true", markup: p.reply_markup,
+      SENT.push({ uid: String(p.chat_id), text: p.caption || p.media?.[0]?.caption || "", silent: p.disable_notification === "true", markup: p.reply_markup,
         photos: files.length, png: files[0][1] as Blob });
     }
     if (url.endsWith("/editMessageText")) EDITS.push({ text: p.text, markup: p.reply_markup });
@@ -68,7 +68,11 @@ globalThis.fetch = (async (input: any, init: any = {}) => {
     const day = new URL(url).searchParams.get("start_date");
     return json({ daily: { weather_code: [1], temperature_2m_min: [-3], temperature_2m_max: [4], precipitation_sum: [0],
       precipitation_probability_max: [10], wind_speed_10m_max: [5], wind_gusts_10m_max: [9],
-      sunrise: [`${day}T07:40`], sunset: [`${day}T16:15`] }, hourly: { time: [], temperature_2m: [], precipitation_probability: [] } });
+      sunrise: [`${day}T07:40`], sunset: [`${day}T16:15`] },
+      hourly: { time: Array.from({ length: 24 }, (_, h) => `${day}T${String(h).padStart(2, "0")}:00`),
+        temperature_2m: Array.from({ length: 24 }, (_, h) => -3 + Math.round(7 * Math.sin((Math.PI * h) / 24))),
+        precipitation_probability: Array.from({ length: 24 }, (_, h) => (h > 12 && h < 18 ? 40 : 5)),
+        weather_code: Array.from({ length: 24 }, (_, h) => (h > 12 && h < 18 ? 61 : 2)) } });
   }
   if (url.includes("open-meteo")) throw new Error("нет сети в тесте");
   if (url.startsWith("https://nominatim.openstreetmap.org/reverse")) {
@@ -318,7 +322,12 @@ const main = async () => {
   const fetched = W.wxCalls;
   assert.ok(fetched >= 1, "проверка должна обновить прогноз");
   m = await say(2020, "🌤 Погода");
-  assert.ok(m[0].text.includes("Погода") && m[0].text.includes("от −3° до +4°"), m[0].text);
+  assert.ok(m[0].photos === 1 && m[0].text.includes("Погода") && m[0].text.includes("от −3° до +4°"), JSON.stringify(m[0]));
+  await (await import("fs/promises")).writeFile("/tmp/test-wx.png", Buffer.from(await m[0].png!.arrayBuffer()));
+  // утро: альбом «график + погода», текст — подписью под альбомом (одно сообщение)
+  m = await say(2020, "/morning");
+  assert.ok(m.length === 1 && m[0].photos === 2 && m[0].text.includes("Доброе утро") && m[0].text.includes("Погода"),
+    JSON.stringify(m.map((x) => [x.photos, x.text.slice(0, 30)])));
   assert.equal(W.wxCalls, fetched, "ответ «Погода» — из базы");
   at(D2, 9, 55); await tick();
   assert.equal(W.wxCalls, fetched, "прогноз моложе часа не перекачиваем");

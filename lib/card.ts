@@ -14,18 +14,18 @@ export type CardData = {
 };
 
 const W = 1080, PAD = 56, INNER = 28, BAR_W = W - 2 * PAD - 2 * INNER, BAR_H = 64;
-const C = {
+export const C = {
   bg: "#0b1220", panel: "#131c2e", line: "#1f2a40", text: "#f1f5f9", muted: "#94a3b8", dim: "#64748b",
   on: "#34d399", off: "#fb4f6d", maybe: "#f5b83d", onSoft: "rgba(52,211,153,0.14)", offSoft: "rgba(251,79,109,0.16)",
   maybeSoft: "rgba(245,184,61,0.16)",
 };
 
-type El = { type: string; props: { style: Record<string, any>; children?: any } };
-const box = (style: Record<string, any>, ...children: any[]): El => {
+export type El = { type: string; props: { style: Record<string, any>; children?: any } };
+export const box = (style: Record<string, any>, ...children: any[]): El => {
   const kids = children.flat().filter((c) => c !== null && c !== undefined && c !== false && c !== "");
   return { type: "div", props: { style: { display: "flex", ...style }, children: kids.length === 1 ? kids[0] : kids } };
 };
-const txt = (s: string, style: Record<string, any> = {}) => box(style, s);
+export const txt = (s: string, style: Record<string, any> = {}) => box(style, s);
 
 const colorOf = (k: string) => (k === "1" ? C.on : k === "0" ? C.off : C.maybe);
 
@@ -127,10 +127,12 @@ const loadFonts = () => (fonts ||= Promise.all(([[400, "Regular"], [600, "SemiBo
   data: await readFile(path.join(process.cwd(), "assets", "fonts", `Inter-${n}.otf`)),
 }))));
 
-export async function renderCard(d: CardData): Promise<Buffer> {
-  const res = new ImageResponse(cardElement(d) as any, { width: W, height: cardHeight(d), fonts: (await loadFonts()) as any });
+export async function renderEl(el: El, width: number, height: number): Promise<Buffer> {
+  const res = new ImageResponse(el as any, { width, height, fonts: (await loadFonts()) as any });
   return Buffer.from(await res.arrayBuffer());
 }
+
+export const renderCard = (d: CardData) => renderEl(cardElement(d), W, cardHeight(d));
 
 /** Разогрев (шрифты + wasm) — пока бот ждёт базу, чтобы первая картинка не тормозила ответ. */
 let warm: Promise<unknown> | null = null;

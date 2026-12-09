@@ -14,7 +14,8 @@ import { getStore, type Store } from "./store";
 import { CAPTION_MAX, deleteMsgs, makeSender, tgSoft, visibleLen, type Sender, type SendOpts } from "./telegram";
 import { addDays, diffDays, hhmm, localToMs, now, parts, today } from "./time";
 import { prewarmCard, renderCard, type CardData } from "./card";
-import { warmWeather, weatherText } from "./weather";
+import { warmWeather, weatherInfo, weatherText } from "./weather";
+import { renderWeatherCard } from "./wxcard";
 
 // ================================================================ состояние
 
@@ -396,6 +397,24 @@ async function cardsFor(st: State, uid: string, t: number, only?: string): Promi
   }
 }
 
+/** Картинка погоды для города пользователя. Не вышло — без неё (текст всё равно будет). */
+async function weatherCards(st: State, store: Store, uid: string, t: number): Promise<Buffer[]> {
+  try {
+    const day = today(t);
+    const info = await weatherInfo(store, userCity(st, uid), day);
+    return [await renderWeatherCard({ info, dayLabel: dayHead(day, day).replace(/<\/?b>|📅 /g, ""), nowHour: parts(t).h })];
+  } catch (e: any) {
+    console.log("картинка погоды:", String(e?.message || e).slice(0, 200));
+    return [];
+  }
+}
+
+/** Утро: картинки графиков + картинка погоды, текст — подписью под альбомом. */
+async function morningMsg(ctx: Ctx, uid: string, t: number): Promise<{ text: string; photos: Buffer[] }> {
+  const [sched, wx] = await Promise.all([cardsFor(ctx.st, uid, t), weatherCards(ctx.st, ctx.store, uid, t)]);
+  return { text: await morningText(ctx, uid, t, !sched.length), photos: [...sched, ...wx] };
+}
+
 // ================================================================ сообщения пользователей
 
 /** График очереди есть в базе? Если очередь новая (на неё ещё никто не подписан) — один раз берём с сайта ДТЭК. */
@@ -647,10 +666,13 @@ async function handleMessage(ctx: Ctx, msg: any) {
       return void (await ctx.put(uid, "screen", dayText(st, uid, addDays(td, sel), td, !photos.length), { markup: dayKb(sel), photos }));
     }
     case cmd === "/status": return void (await ctx.put(uid, "screen", statusText(st, uid, t)));
-    case cmd === "/weather": return void (await ctx.put(uid, "screen", await weatherText(ctx.store, userCity(st, uid), td, parts(t).h)));
+    case cmd === "/weather": {
+      const [text, photos] = await Promise.all([weatherText(ctx.store, userCity(st, uid), td, parts(t).h), weatherCards(st, ctx.store, uid, t)]);
+      return void (await ctx.put(uid, "screen", text, { photos }));
+    }
     case cmd === "/morning": {
-      const photos = await cardsFor(st, uid, t);
-      return void (await ctx.put(uid, "screen", await morningText(ctx, uid, t, !photos.length), { photos }));
+      const mm = await morningMsg(ctx, uid, t);
+      return void (await ctx.put(uid, "screen", mm.text, { photos: mm.photos }));
     }
     case cmd.startsWith("/"):
       if (u.subs.length) { await ctx.put(uid, "kb", HELP, { markup: MAIN_KB }); return void (await ctx.clear(uid, "screen")); }
@@ -894,9 +916,9 @@ async function sendDue(ctx: Ctx, t: number) {
     if (!(await ctx.store.hsetnx("sent", e.key, String(t)))) continue; // уже отправил другой запуск
     ctx.st.sent[e.key] = String(t);
     const quiet = e.kind !== "morning" && prefs(ctx.st.users[e.uid]).quiet;
-    const photos = e.kind === "morning" ? await cardsFor(ctx.st, e.uid, now()) : [];
+    const mm = e.kind === "morning" ? await morningMsg(ctx, e.uid, now()) : null;
     const slot = e.kind === "morning" ? "morning" : `power:${e.g}`;
-    const ok = await ctx.put(e.uid, slot, await e.run(!photos.length), { quiet, photos });
+    const ok = await ctx.put(e.uid, slot, mm ? mm.text : await e.run(true), { quiet, photos: mm?.photos });
     if (!ok) { await ctx.store.hdel("sent", e.key); delete ctx.st.sent[e.key]; }
   }
   const cutoff = t - 2 * 86400e3;
@@ -950,8 +972,8 @@ export async function tick(opts: { force?: boolean; morningNow?: boolean; store?
     }
     if (opts.morningNow) {
       for (const [uid, u] of Object.entries(st.users)) if (u.subs?.length) {
-        const photos = await cardsFor(st, uid, t);
-        await ctx.put(uid, "morning", await morningText(ctx, uid, t, !photos.length), { photos });
+        const mm = await morningMsg(ctx, uid, t);
+        await ctx.put(uid, "morning", mm.text, { photos: mm.photos });
       }
     }
     await sendDue(ctx, t);
@@ -971,7 +993,7 @@ export async function handleWebhook(update: any, store: Store = getStore()) {
   const t0 = Date.now();
   const chat = update?.message?.chat;
   const typing = chat?.type === "private" ? tgSoft("sendChatAction", { chat_id: chat.id, action: "typing" }).catch(() => {}) : null;
-  if (["/today", "/tomorrow", "/morning"].includes(intent(String(update?.message?.text || "")))) void prewarmCard();
+  if (["/today", "/tomorrow", "/morning", "/weather"].includes(intent(String(update?.message?.text || "")))) void prewarmCard();
   const st = await loadState(store);
   const dbMs = Date.now() - t0;
   const ctx = new Ctx(store, st);

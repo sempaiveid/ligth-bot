@@ -42,7 +42,7 @@ async function place(store: Store, city: string): Promise<[number, number, strin
   }
 }
 
-const temp = (x: number) => { const v = Math.round(x); return v > 0 ? `+${v}°` : v < 0 ? `−${-v}°` : "0°"; };
+export const temp = (x: number) => { const v = Math.round(x); return v > 0 ? `+${v}°` : v < 0 ? `−${-v}°` : "0°"; };
 
 // Прогноз хранится в базе (хэш "wx", поле "<город>|<день>"). Проверка раз в 15 минут обновляет его раз в час,
 // поэтому ответы на «Погода» и утренняя сводка берут его из базы, а не с Open-Meteo.
@@ -76,29 +76,52 @@ export async function warmWeather(store: Store, city: string, day: string) {
   }
 }
 
+/** Погода на день — разобранная (для текста и картинки). */
+export type WxInfo = {
+  name: string; day: string; code: number | null; desc: string; emoji: string;
+  tmin: number | null; tmax: number | null; prob: number; rain: number;
+  wind: number | null; gusts: number | null; sunrise: string; sunset: string;
+  hours: Record<number, { t: number | null; p: number | null; code: number | null }>;
+};
+
+export const wmo = (code: number | null | undefined) => WMO[code as number] || ["🌡", "—"];
+
+export async function weatherInfo(store: Store, city: string, day: string): Promise<WxInfo> {
+  const { w, name } = await forecast(store, city, day, WX_MAX_AGE_MIN);
+  const d: Record<string, any> = {};
+  for (const [k, v] of Object.entries(w.daily || {})) d[k] = Array.isArray(v) ? v[0] : null;
+  const hr = w.hourly || {};
+  const hours: WxInfo["hours"] = {};
+  (hr.time || []).forEach((ts: string, i: number) => {
+    hours[Number(String(ts).slice(11, 13))] = {
+      t: hr.temperature_2m?.[i] ?? null, p: hr.precipitation_probability?.[i] ?? null, code: hr.weather_code?.[i] ?? null,
+    };
+  });
+  const [emoji, desc] = wmo(d.weather_code);
+  return {
+    name, day, code: d.weather_code ?? null, desc, emoji, tmin: d.temperature_2m_min ?? null, tmax: d.temperature_2m_max ?? null,
+    prob: d.precipitation_probability_max || 0, rain: d.precipitation_sum || 0,
+    wind: d.wind_speed_10m_max ?? null, gusts: d.wind_gusts_10m_max ?? null,
+    sunrise: d.sunrise ? String(d.sunrise).slice(11, 16) : "", sunset: d.sunset ? String(d.sunset).slice(11, 16) : "", hours,
+  };
+}
+
 export async function weatherText(store: Store, city: string, day: string, fromHour = 0): Promise<string> {
-  let w: any, name: string;
+  let x: WxInfo;
   try {
-    ({ w, name } = await forecast(store, city, day, WX_MAX_AGE_MIN));
+    x = await weatherInfo(store, city, day);
   } catch (e) {
     console.log("погода:", String(e));
     return "🌡 Погоду получить не удалось.";
   }
-  const d: Record<string, any> = {};
-  for (const [k, v] of Object.entries(w.daily || {})) d[k] = Array.isArray(v) ? v[0] : null;
-  const hr = w.hourly || {};
-  const byHour: Record<number, { t: number | null; p: number | null }> = {};
-  (hr.time || []).forEach((ts: string, i: number) => {
-    byHour[Number(ts.slice(11, 13))] = { t: hr.temperature_2m?.[i] ?? null, p: hr.precipitation_probability?.[i] ?? null };
-  });
-  const [emoji, desc] = WMO[d.weather_code] || ["🌡", "—"];
-  const lines = [`${emoji} <b>Погода</b>${name ? ` · ${esc(name)}` : ""}: ${desc}`];
-  if (d.temperature_2m_min != null && d.temperature_2m_max != null) {
+  const byHour = x.hours;
+  const lines = [`${x.emoji} <b>Погода</b>${x.name ? ` · ${esc(x.name)}` : ""}: ${x.desc}`];
+  if (x.tmin != null && x.tmax != null) {
     const pts = ([["утром", 8], ["днём", 14], ["вечером", 20]] as const)
       .filter(([, h]) => byHour[h]?.t != null).map(([n, h]) => `${n} ${temp(byHour[h].t!)}`);
-    lines.push(`🌡 от ${temp(d.temperature_2m_min)} до ${temp(d.temperature_2m_max)}${pts.length ? " · " + pts.join(", ") : ""}`);
+    lines.push(`🌡 от ${temp(x.tmin)} до ${temp(x.tmax)}${pts.length ? " · " + pts.join(", ") : ""}`);
   }
-  const prob = d.precipitation_probability_max || 0, rain = d.precipitation_sum || 0;
+  const prob = x.prob, rain = x.rain;
   if (prob >= 30 || rain >= 0.5) {
     const wet: number[] = [];
     for (let h = fromHour; h < 24; h++) if ((byHour[h]?.p || 0) >= 50) wet.push(h);
@@ -114,9 +137,7 @@ export async function weatherText(store: Store, city: string, day: string, fromH
     if (spans.length) txt += " · скорее всего " + spans.slice(0, 3).join(", ");
     lines.push(txt);
   }
-  if (d.wind_speed_10m_max != null) {
-    lines.push(`💨 Ветер до ${Math.round(d.wind_speed_10m_max)} м/с` + (d.wind_gusts_10m_max ? `, порывы до ${Math.round(d.wind_gusts_10m_max)}` : ""));
-  }
-  if (d.sunrise && d.sunset) lines.push(`🌅 ${String(d.sunrise).slice(11, 16)} · 🌇 ${String(d.sunset).slice(11, 16)}`);
+  if (x.wind != null) lines.push(`💨 Ветер до ${Math.round(x.wind)} м/с` + (x.gusts ? `, порывы до ${Math.round(x.gusts)}` : ""));
+  if (x.sunrise && x.sunset) lines.push(`🌅 ${x.sunrise} · 🌇 ${x.sunset}`);
   return lines.join("\n");
 }

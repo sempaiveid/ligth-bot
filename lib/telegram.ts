@@ -93,12 +93,14 @@ export function makeSender(onBlocked: (uid: string) => Promise<void>, log: [stri
     // Картинки: одна и текст влезает в подпись — одним сообщением; иначе картинки, следом текст.
     const photos = (opts.photos || []).slice(0, 10);
     if (photos.length) {
-      const asCaption = photos.length === 1 && visibleLen(text) <= CAPTION_MAX;
+      // одна картинка — подпись с кнопками; альбом — подпись под альбомом (у альбома кнопок не бывает)
+      const asCaption = visibleLen(text) <= CAPTION_MAX && (photos.length === 1 || !opts.markup);
       const err = await retry(() => photos.length === 1
         ? tgForm("sendPhoto", { chat_id: String(uid), disable_notification: String(silent),
           ...(asCaption ? { caption: text, parse_mode: "HTML", ...markup } : {}) }, { photo: photos[0] })
         : tgForm("sendMediaGroup", { chat_id: String(uid), disable_notification: String(silent),
-          media: photos.map((_, i) => ({ type: "photo", media: `attach://p${i}` })) },
+          media: photos.map((_, i) => ({ type: "photo", media: `attach://p${i}`,
+            ...(i === 0 && asCaption ? { caption: text, parse_mode: "HTML" } : {}) })) },
           Object.fromEntries(photos.map((p, i) => [`p${i}`, p]))));
       if (!err && asCaption) return sent;
       if (err) {
