@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: "*/10 * * * *"   # каждые 10 минут (GitHub иногда запускает с опозданием)
   workflow_dispatch:          # кнопка «Run workflow» для ручного запуска
+    inputs:
+      morning_now:
+        description: "Прислать утреннюю сводку (свет + погода) прямо сейчас"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -44,6 +49,10 @@ jobs:
           ADDRESSES: ${{ secrets.ADDRESSES }}
           LEAD_MINUTES: ${{ vars.LEAD_MINUTES || '60' }}
           MIRROR_URL: ${{ vars.MIRROR_URL }}
+          MORNING_TIME: ${{ vars.MORNING_TIME || '08:00' }}
+          MORNING_NOW: ${{ inputs.morning_now }}
+          WEATHER_LAT: ${{ vars.WEATHER_LAT }}
+          WEATHER_LON: ${{ vars.WEATHER_LON }}
           STATE_FILE: state/state.json
           SLEEP_WINDOW: "540"        # ждать до 9 мин, чтобы напоминание пришло точно вовремя
         run: python bot.py

@@ -48,6 +48,7 @@ SLEEP_WINDOW = int(env("SLEEP_WINDOW", "0"))
 FAIL_ALERT_AFTER = int(env("FAIL_ALERT_AFTER", "6"))
 STATE_FILE = env("STATE_FILE", "state/state.json")
 MIRROR_URL = env("MIRROR_URL", "")
+MORNING_TIME = env("MORNING_TIME", "08:00")  # «off» — выключить утреннюю сводку
 RESOLVE_RETRY_HOURS = 6
 RESOLVER_VERSION = 2  # при изменении логики поиска адреса — сразу пробуем заново
 UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -565,6 +566,146 @@ def is_unscheduled(sub_type: str) -> bool:
 
 
 # --------------------------------------------------------------------------
+# Погода (Open-Meteo, без ключа)
+# --------------------------------------------------------------------------
+
+WMO = {0: ("☀️", "ясно"), 1: ("🌤", "в основном ясно"), 2: ("⛅", "переменная облачность"),
+       3: ("☁️", "пасмурно"), 45: ("🌫", "туман"), 48: ("🌫", "туман с изморозью"),
+       51: ("🌦", "слабая морось"), 53: ("🌦", "морось"), 55: ("🌧", "сильная морось"),
+       56: ("🌧", "ледяная морось"), 57: ("🌧", "ледяная морось"), 61: ("🌦", "небольшой дождь"),
+       63: ("🌧", "дождь"), 65: ("🌧", "сильный дождь"), 66: ("🌧", "ледяной дождь"),
+       67: ("🌧", "сильный ледяной дождь"), 71: ("🌨", "небольшой снег"), 73: ("🌨", "снег"),
+       75: ("❄️", "сильный снег"), 77: ("🌨", "снежная крупа"), 80: ("🌦", "кратковременный дождь"),
+       81: ("🌧", "ливни"), 82: ("⛈", "сильные ливни"), 85: ("🌨", "снегопад"),
+       86: ("❄️", "сильный снегопад"), 95: ("⛈", "гроза"), 96: ("⛈", "гроза с градом"),
+       99: ("⛈", "сильная гроза с градом")}
+WD_FULL = ["Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота", "Воскресенье"]
+MONTHS = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа",
+          "сентября", "октября", "ноября", "декабря"]
+ODESA = (46.4825, 30.7233, "Одеса")
+
+
+def http_json(url: str, params: dict):
+    req = urllib.request.Request(url + "?" + urllib.parse.urlencode(params), headers={"User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def weather_place(addresses, state):
+    lat, lon = env("WEATHER_LAT"), env("WEATHER_LON")
+    if lat and lon:
+        return float(lat), float(lon), env("WEATHER_PLACE")
+    if state.get("geo"):
+        return tuple(state["geo"])
+    city = norm_city(addresses[0]["city"]) if addresses else ""
+    geo = ODESA
+    try:
+        res = http_json("https://geocoding-api.open-meteo.com/v1/search",
+                        {"name": city, "count": 20, "language": "uk", "countryCode": "UA"}).get("results") or []
+        res.sort(key=lambda r: ("одес" not in str(r.get("admin1", "")).lower(), -(r.get("population") or 0)))
+        if res:
+            geo = (res[0]["latitude"], res[0]["longitude"], res[0].get("name") or city)
+    except Exception as e:
+        log(f"геокодер: {e}")
+        return ODESA
+    state["geo"] = list(geo)
+    return geo
+
+
+def fmt_temp(x) -> str:
+    v = int(round(float(x)))
+    return f"+{v}°" if v > 0 else (f"−{-v}°" if v < 0 else "0°")
+
+
+def weather_text(addresses, state, day: dt.date) -> str:
+    lat, lon, place = weather_place(addresses, state)
+    try:
+        w = http_json("https://api.open-meteo.com/v1/forecast", {
+            "latitude": lat, "longitude": lon, "timezone": "Europe/Kyiv", "wind_speed_unit": "ms",
+            "start_date": day.isoformat(), "end_date": day.isoformat(),
+            "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum,"
+                     "precipitation_probability_max,wind_speed_10m_max,wind_gusts_10m_max,sunrise,sunset",
+            "hourly": "temperature_2m,precipitation_probability,weather_code"})
+    except Exception as e:
+        log(f"погода: {e}")
+        return "🌡 Погоду получить не удалось."
+    d = {k: (v[0] if isinstance(v, list) and v else None) for k, v in (w.get("daily") or {}).items()}
+    hr = w.get("hourly") or {}
+    by_hour = {}
+    for i, ts in enumerate(hr.get("time") or []):
+        try:
+            by_hour[int(ts[11:13])] = {k: (hr[k][i] if i < len(hr.get(k) or []) else None)
+                                       for k in ("temperature_2m", "precipitation_probability")}
+        except (ValueError, TypeError):
+            pass
+    emoji, desc = WMO.get(d.get("weather_code"), ("🌡", "—"))
+    lines = [f"{emoji} <b>Погода</b>" + (f" · {html.escape(str(place))}" if place else "") + f": {desc}"]
+    if d.get("temperature_2m_min") is not None and d.get("temperature_2m_max") is not None:
+        line = f"🌡 от {fmt_temp(d['temperature_2m_min'])} до {fmt_temp(d['temperature_2m_max'])}"
+        parts = [f"{name} {fmt_temp(by_hour[h]['temperature_2m'])}" for name, h in
+                 (("утром", 8), ("днём", 14), ("вечером", 20))
+                 if by_hour.get(h, {}).get("temperature_2m") is not None]
+        lines.append(line + (" · " + ", ".join(parts) if parts else ""))
+    prob, rain = d.get("precipitation_probability_max"), d.get("precipitation_sum")
+    if (prob or 0) >= 30 or (rain or 0) >= 0.5:
+        wet = [h for h in range(24) if (by_hour.get(h, {}).get("precipitation_probability") or 0) >= 50]
+        spans, i = [], 0
+        while i < len(wet):
+            j = i
+            while j + 1 < len(wet) and wet[j + 1] == wet[j] + 1:
+                j += 1
+            spans.append(f"{wet[i]:02d}:00–{wet[j] + 1:02d}:00")
+            i = j + 1
+        txt = f"☔ Осадки: вероятность {prob or 0}%"
+        if rain:
+            txt += f", {rain:.1f} мм".replace(".", ",")
+        if spans:
+            txt += " · скорее всего " + ", ".join(spans[:3])
+        lines.append(txt)
+    if d.get("wind_speed_10m_max") is not None:
+        wind = f"💨 Ветер до {round(d['wind_speed_10m_max'])} м/с"
+        if d.get("wind_gusts_10m_max"):
+            wind += f", порывы до {round(d['wind_gusts_10m_max'])}"
+        lines.append(wind)
+    if d.get("sunrise") and d.get("sunset"):
+        lines.append(f"🌅 {d['sunrise'][11:16]} · 🌇 {d['sunset'][11:16]}")
+    return "\n".join(lines)
+
+
+def morning_text(addresses, state, t: dt.datetime) -> str:
+    today = t.date()
+    out = [f"☀️ <b>Доброе утро!</b> {WD_FULL[today.weekday()]}, {today.day} {MONTHS[today.month - 1]}"]
+    for a in addresses:
+        st = state["addr"].get(a["id"], {})
+        slots = state["sched"].get(a["id"], {}).get(today.isoformat())
+        head = (f"💡 <b>Свет</b>" + (f" · {html.escape(a['label'])}" if len(addresses) > 1 else "")
+                + (f" · очередь {show_group(st['group'])}" if st.get("group") else ""))
+        body = (fmt_day(slots, today, today).split("\n", 1)[1] if slots
+                else "ДТЭК пока не опубликовал график на сегодня")
+        nxt = [x for x in timeline(state["sched"].get(a["id"], {})) if x[2] == "0" and x[0] <= t < x[1]]
+        if nxt:
+            body = f"Сейчас света нет до {fmt_end(nxt[0][1], today)}\n" + body
+        if st.get("home") and is_unscheduled(st["home"].split("|")[0]):
+            body += f"\n⚡ {html.escape(st['home'].replace('|', ' '))}"
+        out.append(f"{head}\n{body}")
+    out.append(weather_text(addresses, state, today))
+    return "\n\n".join(out)
+
+
+def morning_due(state, t: dt.datetime):
+    if MORNING_TIME.lower() in ("off", "no", "нет", "0", "false"):
+        return None
+    try:
+        hh, mm = (int(x) for x in MORNING_TIME.split(":"))
+    except ValueError:
+        return None
+    due = t.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    if state.get("morning_sent") == t.date().isoformat() or t > due + dt.timedelta(hours=3):
+        return None
+    return due
+
+
+# --------------------------------------------------------------------------
 # Состояние
 # --------------------------------------------------------------------------
 
@@ -756,7 +897,9 @@ def process(fact: dict, homes: dict, addresses: list, state: dict, today: dt.dat
                 head = f"🔀 <b>Очередь изменилась: {show_group(old_group)} → {show_group(group)}</b>"
             else:
                 head = ("✅ <b>Свет-бот запущен</b>\n"
-                        f"Предупрежу за {fmt_dur(LEAD_MIN)} до отключения и напишу, когда ДТЭК изменит график.")
+                        f"Предупрежу за {fmt_dur(LEAD_MIN)} до отключения и напишу, когда ДТЭК изменит график."
+                        + (f" Каждое утро в {MORNING_TIME} — сводка: свет и погода на день."
+                           if MORNING_TIME.lower() not in ("off", "no", "нет", "0", "false") else ""))
             msgs.append(f"{head}\n{addr_line(a, st)}{where}\n\n{full_schedule(aid, state, today)}{upd_line}"
                         + ("" if st.get("init") else "\n\nКоманды: /today /tomorrow /status"))
             st["init"] = True
@@ -817,18 +960,23 @@ def send_reminders(addresses, state, out: Outbox) -> None:
     deadline = time.time() + SLEEP_WINDOW
     while True:
         t = now()
+        md = morning_due(state, t)
+        if md and md <= t:
+            if out.send(morning_text(addresses, state, t)):
+                state["morning_sent"] = t.date().isoformat()
+            md = None
         rem = pending_reminders(addresses, state, t)
         for due, s, e, a, key in [r for r in rem if r[0] <= t]:
             if out.send(reminder_text(a, state["addr"].get(a["id"], {}), s, e, t)):
                 state["reminded"][key] = t.isoformat()
         save_state(state)
-        later = [r for r in rem if r[0] > t]
-        if not later or NOW_OVERRIDE:
+        events = [r[0] for r in rem if r[0] > t] + ([md] if md else [])
+        if not events or NOW_OVERRIDE:
             break
-        wait = (later[0][0] - t).total_seconds()
+        wait = (min(events) - t).total_seconds()
         if time.time() + wait > deadline:
             break
-        log(f"жду {int(wait)} с до напоминания")
+        log(f"жду {int(wait)} с до следующего сообщения")
         time.sleep(wait + 1)
     cutoff = now() - dt.timedelta(days=2)
     for key in [k for k in state["reminded"] if dt.datetime.fromisoformat(k.split("|", 1)[1]) < cutoff]:
@@ -881,8 +1029,15 @@ def handle_commands(updates, addresses, state, chat_id, out: Outbox, skip_start:
             if not (skip_start and cmd == "/start"):
                 out.send(status_text(addresses, state, t))
             continue
+        elif cmd in ("/weather", "погода", "/погода"):
+            out.send(weather_text(addresses, state, t.date()))
+            continue
+        elif cmd in ("/morning", "утро", "сводка"):
+            out.send(morning_text(addresses, state, t))
+            continue
         else:
-            out.send("Команды: /today — сегодня, /tomorrow — завтра, /status — что сейчас.")
+            out.send("Команды: /today — свет сегодня, /tomorrow — завтра, /status — что сейчас, "
+                     "/weather — погода, /morning — утренняя сводка.")
             continue
         parts = []
         for a in addresses:
@@ -918,13 +1073,15 @@ def run_once() -> int:
         log("Не знаю, кому писать: открой своего бота в Telegram и нажми Start, потом перезапусти.")
         save_state(state)
         return 0
-    if tg and not state.get("commands_set") and not DRY_RUN:
+    if tg and state.get("commands_set") != 2 and not DRY_RUN:
         try:
             tg.call("setMyCommands", commands=[
-                {"command": "today", "description": "График на сегодня"},
-                {"command": "tomorrow", "description": "График на завтра"},
-                {"command": "status", "description": "Что сейчас со светом"}])
-            state["commands_set"] = True
+                {"command": "today", "description": "Свет: график на сегодня"},
+                {"command": "tomorrow", "description": "Свет: график на завтра"},
+                {"command": "status", "description": "Что сейчас со светом"},
+                {"command": "weather", "description": "Погода на сегодня"},
+                {"command": "morning", "description": "Утренняя сводка: свет + погода"}])
+            state["commands_set"] = 2
         except Exception as e:
             log(f"setMyCommands: {e}")
     out = Outbox(tg, chat_id)
@@ -954,6 +1111,8 @@ def run_once() -> int:
             + ", ".join(show_group(state['addr'].get(a['id'], {}).get('group') or '?') for a in addresses))
     save_state(state)
     handle_commands(updates, addresses, state, chat_id, out, skip_start=first_time)
+    if env("MORNING_NOW").lower() == "true":  # кнопка в Actions: прислать сводку сейчас
+        out.send(morning_text(addresses, state, now()))
     send_reminders(addresses, state, out)
     save_state(state)
     return 0
