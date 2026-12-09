@@ -71,6 +71,17 @@ globalThis.fetch = (async (input: any, init: any = {}) => {
       sunrise: [`${day}T07:40`], sunset: [`${day}T16:15`] }, hourly: { time: [], temperature_2m: [], precipitation_probability: [] } });
   }
   if (url.includes("open-meteo")) throw new Error("нет сети в тесте");
+  if (url.startsWith("https://nominatim.openstreetmap.org/reverse")) {
+    assert.match(init.headers["User-Agent"], /svet-bot/);
+    const lat = Number(new URL(url).searchParams.get("lat"));
+    W.geoCalls = (W.geoCalls || 0) + 1;
+    const a: Record<number, any> = {
+      46.1: { village: "Лиманка", road: "вулиця Перлинна", house_number: "1а" },
+      46.2: { village: "Лиманка", road: "Перлинна вулиця" },
+      46.3: { city: "Одеса", road: "вулиця Невідома", house_number: "3" },
+    };
+    return json({ address: a[lat] || {} });
+  }
   throw new Error("неожиданный запрос " + url);
 }) as any;
 
@@ -111,7 +122,7 @@ const main = async () => {
 
   // 1. Владелец (111) — первый пользователь
   let m = await say(111, "/start", "Влад");
-  assert.ok(to(m, 111)[0].includes("Привет! Это свет-бот") && to(m, 111)[0].includes("Пришли адрес"));
+  assert.ok(to(m, 111)[0].includes("Привет! Это свет-бот") && to(m, 111)[0].includes("Геолокация"), to(m, 111)[0]);
   m = await say(111, "Лиманка Перлинна 1а");
   show("владелец: адрес", m);
   // очередь 5.1 новая: «ищу…» → «беру график…» → итог с картинкой; промежуточные сообщения и сам адрес убраны
@@ -328,6 +339,55 @@ const main = async () => {
   // утро — тоже с картинками
   m = await say(111, "/morning");
   assert.ok(m.some((x) => x.photos) && m.some((x) => x.text.includes("Доброе утро")), JSON.stringify(m.map((x) => [x.photos, x.text.slice(0, 40)])));
+  // 21. Геолокация при старте: кнопка в клавиатуре → «это твой дом?» → подписка
+  const sayLoc = async (uid: number, lat: number, lon = 30.7) => {
+    SENT.length = 0;
+    await bot.handleWebhook({ update_id: ++uidN, message: { message_id: 100000 + uidN, chat: { id: uid, type: "private", first_name: "Гео" },
+      location: { latitude: lat, longitude: lon } } }, store);
+    return [...SENT];
+  };
+  m = await say(6060, "/start", "Гео");
+  const kb0 = JSON.stringify(m.find((x) => x.uid === "6060")!.markup);
+  assert.ok(kb0.includes('"request_location":true') && kb0.includes("🔢 Выбрать очередь"), kb0);
+  m = await sayLoc(6060, 46.1);
+  show("геолокация", m);
+  const conf = m.find((x) => x.text.includes("Похоже, это твой дом"))!;
+  assert.ok(conf && conf.text.includes("Лиманка, Перлинна 1/А") && conf.text.includes("очередь <b>5.1</b>") && JSON.stringify(conf.markup).includes("geo:ok"), JSON.stringify(m));
+  r = await cb(6060, "geo:ok");
+  assert.ok(r.sent.some((x) => x.text.includes("Готово") && JSON.stringify(x.markup ?? {}).includes("💡 Сегодня")), JSON.stringify(r.sent.map((x) => x.text)));
+  assert.equal(JSON.parse(await store.hget("users", "6060")).subs.length, 1);
+
+  // 22. По точке нашлась только улица → спросить номер дома
+  await say(6061, "/start", "Гео2");
+  m = await sayLoc(6061, 46.2);
+  assert.ok(m.some((x) => x.text.includes("Ты на улице") && x.text.includes("Напиши номер дома")), JSON.stringify(m.map((x) => x.text)));
+  m = await say(6061, "1б");
+  assert.ok(m.some((x) => x.text.includes("Перлинна 1/Б")), JSON.stringify(m.map((x) => x.text)));
+  // 23. Точка, где дома нет в базе
+  m = await sayLoc(6061, 46.3);
+  assert.ok(m.some((x) => x.text.includes("не нашёл дом")), JSON.stringify(m.map((x) => x.text)));
+
+  // 24. Сменить адрес на очередь: «Мои адреса» → ✏️ → «3.2» → старый адрес убран, внизу снова меню
+  m = await say(6060, "🏠 Мои адреса");
+  const chg = JSON.parse(JSON.stringify(m[0].markup)).inline_keyboard[0][0].callback_data;
+  assert.ok(chg.startsWith("chg:"), chg);
+  r = await cb(6060, chg);
+  assert.ok(r.sent[0].text.includes("Меняем") && JSON.stringify(r.sent[0].markup).includes("↩️ Отмена"), JSON.stringify(r.sent));
+  m = await say(6060, "3.2");
+  assert.ok(m.some((x) => x.text.includes("Подписал на очередь 3.2") && JSON.stringify(x.markup ?? {}).includes("💡 Сегодня")), JSON.stringify(m.map((x) => x.text)));
+  assert.deepEqual(JSON.parse(await store.hget("users", "6060")).subs.map((x: any) => x.group || x.addr), ["GPV3.2"]);
+  // 25. Отмена смены
+  r = await cb(6060, "chg:GPV3.2");
+  m = await say(6060, "↩️ Отмена");
+  assert.ok(m[0].text.includes("ничего не меняю") && JSON.stringify(m[0].markup).includes("💡 Сегодня"), JSON.stringify(m));
+  assert.deepEqual(JSON.parse(await store.hget("users", "6060")).subs.map((x: any) => x.group), ["GPV3.2"]);
+  // 26. Добавить по геолокации
+  r = await cb(6060, "add");
+  assert.ok(JSON.stringify(r.sent[0].markup).includes('"request_location":true'));
+  await sayLoc(6060, 46.1);
+  r = await cb(6060, "geo:ok");
+  assert.equal(JSON.parse(await store.hget("users", "6060")).subs.length, 2);
+
   // напоминания — по-прежнему текстом (без картинок)
   console.log("\nNEXT-ВЕРСИЯ: ВСЁ ОК");
 };

@@ -1,6 +1,7 @@
 import { checkSecret } from "@/lib/bot";
 import { Dtek } from "@/lib/dtek";
 import { renderCard } from "@/lib/card";
+import { resolveGeo, reverseGeocode } from "@/lib/geo";
 import { factDays } from "@/lib/schedule";
 import { dbRegion, NeonHttpStore, PgStore, getStore, type Store } from "@/lib/store";
 
@@ -35,7 +36,7 @@ export async function GET(req: Request) {
     }
     out.active = getStore().kind;
   }
-  if (q.has("dtek") || (!q.has("db") && !q.has("card"))) {
+  if (q.has("dtek") || (!q.has("db") && !q.has("card") && !q.has("geo"))) {
     const t0 = Date.now();
     const d = new Dtek(q.has("cache") ? getStore() : undefined);
     try {
@@ -50,6 +51,20 @@ export async function GET(req: Request) {
         }
         out.dtek.streetsMs = Date.now() - t1;
       }
+    } finally {
+      await d.close();
+    }
+  }
+  if (q.get("geo")) {
+    // геолокация: /api/check?key=…&geo=46.48,30.73 — что вернула карта и какой дом нашёлся в базе ДТЭК
+    const [lat, lon] = String(q.get("geo")).split(",").map(Number);
+    const t0 = Date.now();
+    const d = new Dtek(getStore());
+    try {
+      const place = await reverseGeocode(lat, lon);
+      out.geo = { place, result: await resolveGeo(d, place), ms: Date.now() - t0 };
+    } catch (e: any) {
+      out.geo = { error: String(e?.message || e), ms: Date.now() - t0 };
     } finally {
       await d.close();
     }

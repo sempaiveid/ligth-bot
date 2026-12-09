@@ -114,6 +114,18 @@ export type Resolved = { city: string; street: string; house: string };
 
 /** Находит адрес в базе ДТЭК. Город не указан → Одесса, или первые слова — город. */
 export async function resolveText(dtek: Dtek, city: string, street: string, house: string): Promise<Resolved> {
+  const [c, s] = await findStreet(dtek, city, street);
+  const houses = await dtek.houses(c, s);
+  const hk = matchHouse(house, houses);
+  if (!hk) {
+    const some = Object.keys(houses).sort((a, b) => a.length - b.length || a.localeCompare(b)).slice(0, 40).join(", ");
+    throw new AddressError(`Нет дома «${house}» на «${s}» (${c}). В базе есть: ${some}`);
+  }
+  return { city: c, street: s, house: hk };
+}
+
+/** Населённый пункт и улица как в справочнике ДТЭК. */
+export async function findStreet(dtek: Dtek, city: string, street: string): Promise<[string, string]> {
   const cat = await dtek.streets();
   const keys = Object.keys(cat);
   let explicit = !!city;
@@ -150,14 +162,7 @@ export async function resolveText(dtek: Dtek, city: string, street: string, hous
     throw new AddressError(`Не нашёл улицу «${street}» в «${where}». ` + (sug ? `Похожие: ${sug}. ` : "") +
       "Названия — как на сайте ДТЭК, по-украински.");
   }
-  const [c, s] = found;
-  const houses = await dtek.houses(c, s);
-  const hk = matchHouse(house, houses);
-  if (!hk) {
-    const some = Object.keys(houses).sort((a, b) => a.length - b.length || a.localeCompare(b)).slice(0, 40).join(", ");
-    throw new AddressError(`Нет дома «${house}» на «${s}» (${c}). В базе есть: ${some}`);
-  }
-  return { city: c, street: s, house: hk };
+  return found;
 }
 
 export const addrId = (r: Resolved) => createHash("sha1").update(`${r.city}|${r.street}|${r.house}`).digest("hex").slice(0, 10);

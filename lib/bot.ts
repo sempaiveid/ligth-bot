@@ -3,7 +3,8 @@ import {
   CRON_SECRET, FAIL_ALERT_AFTER, LEAD_MIN, LOOKAHEAD_MIN, MAX_SUBS, MORNING_ON, MORNING_TIME, NOTIFY_ON,
   ON_GRACE_MIN, REFRESH_MIN, DEFAULT_CITY,
 } from "./config";
-import { AddressError, addrId, addrLabel, houseInfo, parseUserText, resolveText, type Resolved } from "./address";
+import { AddressError, addrId, addrLabel, houseInfo, parseUserText, resolveText, type HouseInfo, type Resolved } from "./address";
+import { resolveGeo, reverseGeocode } from "./geo";
 import { Dtek, SourceError } from "./dtek";
 import {
   bar, dayTitle, fmtDay, fmtDur, fmtEnd, groupDays, horizonOf, intervals, isUnscheduled, LEGEND, relDay, Sched, shortDay,
@@ -19,7 +20,13 @@ import { warmWeather, weatherText } from "./weather";
 
 type Sub = { addr?: string; group?: string; since: number };
 type Settings = { lead?: number; morning?: boolean; on?: boolean; quiet?: boolean };
-type User = { name: string; subs: Sub[]; joined: number; settings?: Settings };
+type User = {
+  name: string; subs: Sub[]; joined: number; settings?: Settings;
+  replace?: string; // «Сменить»: ключ подписки, которую заменит следующая
+  adding?: boolean; // «➕ Добавить»: ждём адрес / геолокацию / очередь
+  geo?: Resolved; // дом, найденный по геолокации, — ждёт «Да, это мой дом»
+  geoStreet?: { city: string; street: string }; // улица по геолокации — ждём номер дома
+};
 type Addr = Resolved & { group: string | null; home: string };
 type State = {
   users: Record<string, User>; addrs: Record<string, Addr>; gsched: Record<string, Sched>;
@@ -147,7 +154,15 @@ const inWords = (ms: number) => (ms < 60000 ? "меньше минуты" : fmtD
 
 // ================================================================ кнопки
 
-const BTN = { today: "💡 Сегодня", tomorrow: "📅 Завтра", now: "📊 Сейчас", weather: "🌤 Погода", my: "🏠 Мои адреса", settings: "⚙️ Настройки" };
+const BTN = { today: "💡 Сегодня", tomorrow: "📅 Завтра", now: "📊 Сейчас", weather: "🌤 Погода", my: "🏠 Мои адреса", settings: "⚙️ Настройки",
+  loc: "📍 Найти по геолокации", pick: "🔢 Выбрать очередь", cancel: "↩️ Отмена" };
+/** Клавиатура выбора дома: геолокация (только с телефона), очередь, отмена. */
+const chooseKb = (cancel: boolean) => ({
+  keyboard: [[{ text: BTN.loc, request_location: true }], [{ text: BTN.pick }], ...(cancel ? [[{ text: BTN.cancel }]] : [])],
+  resize_keyboard: true, is_persistent: true, input_field_placeholder: "Или адрес: Лиманка, Перлинна, 1а",
+});
+/** Сейчас внизу клавиатура выбора дома (нет адресов, «➕ Добавить» или «✏️ Сменить»). */
+const choosing = (u?: User) => !u?.subs?.length || !!u?.replace || !!u?.adding;
 const MAIN_KB = {
   keyboard: [[{ text: BTN.today }, { text: BTN.tomorrow }], [{ text: BTN.now }, { text: BTN.weather }],
     [{ text: BTN.my }, { text: BTN.settings }]],
@@ -165,8 +180,11 @@ const startKb = () => inline([[{ text: "🔢 Выбрать очередь", dat
 
 function myKb(st: State, uid: string) {
   const subs = st.users[uid]?.subs || [];
-  const rows = subs.map((s) => [{ text: `✖️ ${subLabel(st, s)}`.slice(0, 60), data: `del:${subKey(s)}` }]);
-  rows.push([{ text: "➕ Адрес", data: "add" }, { text: "🔢 Очередь", data: "pick" }]);
+  const rows = subs.map((s) => [
+    { text: `✏️ ${subLabel(st, s)}`.slice(0, 60), data: `chg:${subKey(s)}` },
+    { text: "✖️", data: `del:${subKey(s)}` },
+  ]);
+  if (subs.length < MAX_SUBS) rows.push([{ text: "➕ Добавить адрес или очередь", data: "add" }]);
   return inline(rows);
 }
 function settingsKb(u: User) {
@@ -188,9 +206,11 @@ const featuresText = () =>
   "⚡ предупреждаю о внеплановых отключениях по адресу" +
   (MORNING_ON ? `\n☀️ около ${MORNING_TIME} — сводка: свет и погода на день` : "");
 
-const HOW_TO = "📍 Пришли адрес одной строкой:\n<b>населённый пункт, улица, дом</b>\n" +
-  "<i>например: Лиманка, Перлинна, 1а</i>\n\nЕсли это Одесса, город можно не писать: <i>Дерибасівська, 5</i>.\n" +
-  "Или выбери номер очереди кнопкой ниже.";
+/** Как указать дом. geo — внизу есть кнопка геолокации. */
+const howTo = (geo: boolean) => "Как найти твой дом:\n" +
+  (geo ? `📍 <b>Геолокация</b> — кнопка «${BTN.loc}» внизу, адрес найду сам\n` : "") +
+  "🏠 <b>Адрес</b> одной строкой — <i>Лиманка, Перлинна, 1а</i>\n<i>Одессу можно не писать: Дерибасівська, 5</i>\n" +
+  "🔢 <b>Очередь</b> — если знаешь номер, например <i>5.1</i>";
 
 const HELP = "<b>Как пользоваться</b>\n" +
   `Кнопки внизу: ${Object.values(BTN).join(" · ")}\n\n` +
@@ -199,18 +219,18 @@ const HELP = "<b>Как пользоваться</b>\n" +
 
 function myText(st: State, uid: string): string {
   const subs = st.users[uid]?.subs || [];
-  if (!subs.length) return "У тебя пока нет адресов.\n\n" + HOW_TO;
+  if (!subs.length) return "У тебя пока нет адресов.\n\n" + howTo(true);
   return ["🏠 <b>Твои адреса и очереди</b>", "", ...subs.map((s, i) => {
     const g = subGroup(st, s);
     const tail = g && s.addr ? ` — очередь <b>${showGroup(g)}</b>` : g ? "" : " — <i>вне графика</i>";
     return `${i + 1}. ${esc(subLabel(st, s))}${tail}`;
-  }), "", "<i>Нажми ✖️, чтобы удалить. До 5 адресов.</i>"].join("\n");
+  }), "", "<i>✏️ — сменить адрес или очередь, ✖️ — удалить. До 5 адресов.</i>"].join("\n");
 }
 
 function welcomeText(st: State, uid: string): string {
   const has = !!st.users[uid]?.subs?.length;
   return ["👋 <b>Привет! Это свет-бот</b>", "Графики отключений <b>ДТЭК Одесские электросети</b>.", "",
-    featuresText(), "", has ? myText(st, uid) : HOW_TO].join("\n");
+    featuresText(), "", has ? myText(st, uid) : howTo(true)].join("\n");
 }
 
 /** «📅 Сегодня · ср 09.12» */
@@ -295,7 +315,7 @@ function statusText(st: State, uid: string, t: number): string {
     lines.push(nextLine(tl, cur ? cur.e : t, t));
     for (const aid of info.addrs) if (homeUnscheduled(st.addrs[aid])) lines.push(`⚡ ${esc(st.addrs[aid].home.replace(/\|/g, " "))}`);
   }
-  if (!Object.keys(ug).length) lines.push("", HOW_TO);
+  if (!Object.keys(ug).length) lines.push("", howTo(true));
   const foot: string[] = [];
   if (st.meta.fact_at) foot.push(`проверено ${hhmm(+st.meta.fact_at)}`);
   if (st.meta.last_update) foot.push(`ДТЭК обновил ${esc(st.meta.last_update)}`);
@@ -307,7 +327,7 @@ function statusText(st: State, uid: string, t: number): string {
 /** «Сегодня»/«Завтра». withBar — когда картинки нет, добавить квадратики и легенду. */
 function dayText(st: State, uid: string, day: string, td: string, withBar = false): string {
   const ug = Object.entries(userGroups(st, uid));
-  if (!ug.length) return "У тебя пока нет адресов.\n\n" + HOW_TO;
+  if (!ug.length) return "У тебя пока нет адресов.\n\n" + howTo(true);
   const t = now();
   const blocks = ug.map(([g, info]) => {
     const slots = st.gsched[g]?.[day];
@@ -406,33 +426,61 @@ async function sendSubscribed(ctx: Ctx, uid: string, g: string, head: string, td
 
 const doneTail = "\n\n✨ <i>Дальше я пишу сам: предупрежу заранее и скажу, когда включат свет. Кнопки — внизу.</i>";
 
+/** Подписка добавлена/найдена: «✏️ Сменить» — убрать старую; режимы выбора дома — сбросить. */
+function finishChoice(u: User, newKey: string) {
+  if (u.replace && u.replace !== newKey) u.subs = u.subs.filter((s) => subKey(s) !== u.replace);
+  delete u.replace; delete u.adding; delete u.geo; delete u.geoStreet;
+}
+
+/** Ответ, после которого внизу снова главное меню (если адреса есть). */
+async function backToMenu(ctx: Ctx, uid: string, text: string) {
+  const u = ctx.st.users[uid];
+  await ctx.put(uid, "kb", text, { markup: u.subs.length ? MAIN_KB : chooseKb(false) });
+  await ctx.clear(uid, "screen", "temp");
+}
+
+const tooMany = (u: User) => u.subs.length >= MAX_SUBS && !u.replace;
+const errMarkup = (u: User) => (u.subs.length && !choosing(u) ? startKb() : undefined);
+
 async function addSubscription(ctx: Ctx, uid: string, text: string, fromPending = false) {
   const st = ctx.st, u = st.users[uid];
   const p = parseUserText(text);
   if (!p || p.kind === "need_house") {
-    return void (await ctx.put(uid, "screen", (p ? "🤔 Не хватает номера дома.\n\n" : "🤔 Не понял.\n\n") + HOW_TO, { markup: startKb() }));
+    return void (await ctx.put(uid, "screen", (p ? "🤔 Не хватает номера дома.\n\n" : "🤔 Не понял.\n\n") + howTo(choosing(u)),
+      { markup: errMarkup(u) }));
   }
   if (p.kind === "ask_sub") {
     return void (await ctx.put(uid, "screen", `Уточни подгруппу очереди ${p.n}:`, {
       markup: inline([[{ text: `${p.n}.1`, data: `q:${p.n}.1` }, { text: `${p.n}.2`, data: `q:${p.n}.2` }]]),
     }));
   }
-  if (u.subs.length >= MAX_SUBS) return void (await ctx.put(uid, "screen", `Можно до ${MAX_SUBS} адресов. Удали лишний в «${BTN.my}».`));
+  if (tooMany(u)) return void (await ctx.put(uid, "screen", `Можно до ${MAX_SUBS} адресов. Удали лишний в «${BTN.my}».`));
   const t = now(), td = today(t);
   if (p.kind === "group") {
-    if (u.subs.some((s) => s.group === p.group)) return void (await ctx.put(uid, "screen", `Очередь ${showGroup(p.group)} уже есть в «${BTN.my}».`));
+    if (u.subs.some((s) => s.group === p.group)) {
+      finishChoice(u, p.group);
+      await ctx.saveUser(uid);
+      return void (await backToMenu(ctx, uid, `Очередь <b>${showGroup(p.group)}</b> уже есть в «${BTN.my}».`));
+    }
     u.subs.push({ group: p.group, since: t });
+    finishChoice(u, p.group);
     await ctx.saveUser(uid);
     return void (await sendSubscribed(ctx, uid, p.group, `✅ <b>Подписал на очередь ${showGroup(p.group)}</b>\n\n`, td));
   }
+  await findAndSubscribe(ctx, uid, p.city, p.street, p.house, text, fromPending);
+}
+
+/** Найти дом в базе ДТЭК (справочник и дома — из кэша в базе) и подписать. */
+async function findAndSubscribe(ctx: Ctx, uid: string, city: string, street: string, house: string, text: string, fromPending = false) {
+  const st = ctx.st, u = st.users[uid];
   if (!fromPending) await ctx.put(uid, "temp", "🔎 Ищу адрес в базе ДТЭК…");
-  let res: Resolved, info;
+  let res: Resolved, info: HouseInfo;
   try {
-    res = await resolveText(ctx.dtek, p.city, p.street, p.house); // справочник и дома — из кэша в базе, если есть
+    res = await resolveText(ctx.dtek, city, street, house);
     info = houseInfo((await ctx.dtek.houses(res.city, res.street))[res.house]);
   } catch (e: any) {
     if (e instanceof AddressError) {
-      await ctx.put(uid, "screen", `🤔 ${esc(e.message)}\n\n${HOW_TO}`, { markup: startKb() });
+      await ctx.put(uid, "screen", `🤔 ${esc(e.message)}\n\n${howTo(choosing(u))}`, { markup: errMarkup(u) });
       return void (await ctx.clear(uid, "temp"));
     }
     console.log("поиск адреса:", String(e?.message || e).slice(0, 300));
@@ -445,27 +493,73 @@ async function addSubscription(ctx: Ctx, uid: string, text: string, fromPending 
     }
     return;
   }
+  await subscribeAddress(ctx, uid, res, info);
+}
+
+/** Подписать на найденный дом. */
+async function subscribeAddress(ctx: Ctx, uid: string, res: Resolved, info: HouseInfo) {
+  const st = ctx.st, u = st.users[uid];
+  const t = now(), td = today(t);
   const aid = addrId(res);
   if (u.subs.some((s) => s.addr === aid)) {
-    await ctx.put(uid, "screen", `Этот адрес уже есть: ${esc(addrLabel(res))}.`);
-    return void (await ctx.clear(uid, "temp"));
+    finishChoice(u, aid);
+    await ctx.saveUser(uid);
+    return void (await backToMenu(ctx, uid, `Этот адрес уже есть: <b>${esc(addrLabel(res))}</b>.`));
   }
+  if (tooMany(u)) return void (await ctx.put(uid, "screen", `Можно до ${MAX_SUBS} адресов. Удали лишний в «${BTN.my}».`));
   const g = info.groups[0] || null;
   const sig = info.subType ? [info.subType, info.start, info.end].join("|") : "";
   st.addrs[aid] = { ...res, group: g, home: sig };
   await ctx.saveAddr(aid);
   u.subs.push({ addr: aid, since: t });
+  finishChoice(u, aid);
   await ctx.saveUser(uid);
   const label = esc(addrLabel(res));
   if (!g) {
-    await ctx.put(uid, "kb", `✅ Добавил <b>${label}</b>.\nДТЭК не относит этот дом ни к одной очереди — по графику его ` +
-      "не отключают. Если появится внеплановое отключение, сообщу.", { markup: MAIN_KB });
-    return void (await ctx.clear(uid, "temp", "screen"));
+    return void (await backToMenu(ctx, uid, `✅ Добавил <b>${label}</b>.\nДТЭК не относит этот дом ни к одной очереди — по графику его ` +
+      "не отключают. Если появится внеплановое отключение, сообщу."));
   }
   let msg = `✅ <b>Готово!</b>\n🏠 ${label} → очередь <b>${showGroup(g)}</b>\n\n`;
   if (sig && isUnscheduled(info.subType)) msg += `⚡ ${esc(sig.replace(/\|/g, " "))}\n\n`;
   await sendSubscribed(ctx, uid, g, msg, td);
 }
+
+const streetLabel = (city: string, street: string) => addrLabel({ city, street, house: "" }).trim();
+
+/** Пришла геолокация: точка → адрес на карте → дом в базе ДТЭК → «Это твой дом?». */
+async function handleLocation(ctx: Ctx, uid: string, loc: { latitude: number; longitude: number }) {
+  const u = ctx.st.users[uid];
+  if (tooMany(u)) return void (await ctx.put(uid, "screen", `Можно до ${MAX_SUBS} адресов. Удали лишний в «${BTN.my}».`));
+  await ctx.put(uid, "temp", "📍 Ищу адрес по геолокации…");
+  let r;
+  try {
+    r = await resolveGeo(ctx.dtek, await reverseGeocode(loc.latitude, loc.longitude));
+  } catch (e: any) {
+    console.log("геолокация:", String(e?.message || e).slice(0, 300));
+    await ctx.put(uid, "screen", "😕 Не получилось определить адрес: карта или сайт ДТЭК сейчас не отвечают.\n\n" + howTo(false));
+    return void (await ctx.clear(uid, "temp"));
+  }
+  if (r.kind === "addr") {
+    u.geo = r.res; delete u.geoStreet;
+    await ctx.saveUser(uid);
+    const g = r.groups[0];
+    await ctx.put(uid, "screen", `📍 <b>Похоже, это твой дом:</b>\n🏠 ${esc(addrLabel(r.res))}` +
+      (g ? ` → очередь <b>${showGroup(g)}</b>` : " <i>(вне очередей)</i>") +
+      "\n\n<i>Геолокация бывает неточной — проверь номер дома.</i>", {
+      markup: inline([[{ text: "✅ Да, это мой дом", data: "geo:ok" }], [{ text: "✏️ Другой номер дома", data: "geo:house" }]]),
+    });
+  } else if (r.kind === "street") {
+    u.geoStreet = { city: r.city, street: r.street }; delete u.geo;
+    await ctx.saveUser(uid);
+    await ctx.put(uid, "screen", `📍 Ты на улице <b>${esc(streetLabel(r.city, r.street))}</b>.\n\n✍️ Напиши номер дома — например <i>1а</i>.`);
+  } else {
+    const where = r.place?.display ? `\n<i>На карте: ${esc(r.place.display)}</i>` : "";
+    await ctx.put(uid, "screen", `😕 По этой точке не нашёл дом в базе ДТЭК.${where}\n\n${howTo(false)}`);
+  }
+  await ctx.clear(uid, "temp");
+}
+
+const HOUSE_ONLY = /^\d+\s*[/\-]?\s*[а-яіїєґa-z]?(?:\/\S+)?$/iu;
 
 /** Текст кнопки/команды → действие. */
 function intent(text: string): string {
@@ -477,6 +571,7 @@ function intent(text: string): string {
     [BTN.weather.toLowerCase()]: "/weather", [BTN.my.toLowerCase()]: "/my", [BTN.settings.toLowerCase()]: "/settings",
     "сегодня": "/today", "сьогодні": "/today", "завтра": "/tomorrow", "погода": "/weather", "статус": "/status",
     "сейчас": "/status", "настройки": "/settings", "мои адреса": "/my",
+    [BTN.pick.toLowerCase()]: "/pick", [BTN.cancel.toLowerCase()]: "/cancel", "отмена": "/cancel",
   };
   return byBtn[low] || "";
 }
@@ -486,7 +581,8 @@ async function handleMessage(ctx: Ctx, msg: any) {
   const chat = msg.chat || {};
   if (chat.type !== "private" || !chat.id) return;
   const uid = String(chat.id), text = String(msg.text || "").trim();
-  if (!text) return;
+  const loc = msg.location && Number.isFinite(msg.location.latitude) ? msg.location : null;
+  if (!text && !loc) return;
   if (Number.isInteger(msg.message_id)) ctx.incoming[uid] = [msg.message_id]; // уберём, когда придёт ответ
   if (!st.users[uid]) {
     st.users[uid] = { name: personName(chat), subs: [], joined: now() };
@@ -495,19 +591,38 @@ async function handleMessage(ctx: Ctx, msg: any) {
     else { st.meta.owner ||= (await ctx.store.hget("meta", "owner")) || ""; await ctx.owner(`👤 К свет-боту подключился(ась): <b>${esc(personName(chat))}</b>`); }
   }
   const u = st.users[uid];
+  if (loc) return void (await handleLocation(ctx, uid, loc));
   const cmd = intent(text);
   const t = now(), td = today(t);
+  // улица найдена по геолокации — ждём номер дома
+  if (u.geoStreet && !cmd) {
+    if (HOUSE_ONLY.test(text)) {
+      const gs = u.geoStreet;
+      return void (await findAndSubscribe(ctx, uid, gs.city, gs.street, text.replace(/\s+/g, ""), `${gs.city}, ${gs.street}, ${text}`));
+    }
+    delete u.geoStreet;
+    await ctx.saveUser(uid);
+  }
   const needsSubs = ["/today", "/tomorrow", "/status", "/morning"].includes(cmd);
   if (needsSubs && !u.subs.length) {
-    if (!ctx.prompted.has(uid)) { await ctx.put(uid, "screen", "У тебя пока нет адресов.\n\n" + HOW_TO, { markup: startKb() }); ctx.prompted.add(uid); }
+    if (!ctx.prompted.has(uid)) { await ctx.put(uid, "screen", "У тебя пока нет адресов.\n\n" + howTo(true)); ctx.prompted.add(uid); }
     return;
   }
   switch (true) {
     case cmd === "/start":
       if (ctx.prompted.has(uid) && !u.subs.length) return;
       ctx.prompted.add(uid);
+      if (u.replace || u.adding || u.geo || u.geoStreet) { delete u.replace; delete u.adding; delete u.geo; delete u.geoStreet; await ctx.saveUser(uid); }
       if (u.subs.length) { await ctx.put(uid, "kb", welcomeText(st, uid), { markup: MAIN_KB }); return void (await ctx.clear(uid, "screen")); }
-      return void (await ctx.put(uid, "screen", welcomeText(st, uid), { markup: startKb() }));
+      // новичок: внизу — «📍 Найти по геолокации» и «🔢 Выбрать очередь», или просто адрес текстом
+      await ctx.put(uid, "kb", welcomeText(st, uid), { markup: chooseKb(false) });
+      return void (await ctx.clear(uid, "screen"));
+    case cmd === "/pick":
+      return void (await ctx.put(uid, "screen", "🔢 <b>Выбери свою очередь</b>\n<i>Её можно узнать на сайте ДТЭК или просто прислать мне адрес.</i>", { markup: queueKb() }));
+    case cmd === "/cancel":
+      delete u.replace; delete u.adding; delete u.geo; delete u.geoStreet;
+      await ctx.saveUser(uid);
+      return void (await backToMenu(ctx, uid, u.subs.length ? "↩️ Хорошо, ничего не меняю." : "Пришли адрес, геолокацию или выбери очередь."));
     case cmd === "/help": await ctx.put(uid, "kb", HELP, { markup: MAIN_KB }); return void (await ctx.clear(uid, "screen"));
     case cmd === "/my" || cmd === "/list": return void (await ctx.put(uid, "screen", myText(st, uid), { markup: myKb(st, uid) }));
     case cmd === "/settings": return void (await ctx.put(uid, "screen", settingsText(u), { markup: settingsKb(u) }));
@@ -539,7 +654,7 @@ async function handleMessage(ctx: Ctx, msg: any) {
     }
     case cmd.startsWith("/"):
       if (u.subs.length) { await ctx.put(uid, "kb", HELP, { markup: MAIN_KB }); return void (await ctx.clear(uid, "screen")); }
-      return void (await ctx.put(uid, "screen", HELP, { markup: startKb() }));
+      return void (await ctx.put(uid, "screen", HELP));
     default: return addSubscription(ctx, uid, text);
   }
 }
@@ -578,7 +693,40 @@ async function handleCallback(ctx: Ctx, cq: any) {
   } else if (data.startsWith("q:")) {
     await addSubscription(ctx, uid, data.slice(2));
   } else if (data === "add") {
-    await ctx.put(uid, "screen", HOW_TO);
+    // внизу — геолокация / очередь / отмена; дальше — адрес текстом или кнопкой
+    if (u.subs.length >= MAX_SUBS) toast = `Можно до ${MAX_SUBS} адресов — сначала удали лишний`;
+    else {
+      u.adding = true; delete u.replace;
+      await ctx.saveUser(uid);
+      await ctx.put(uid, "kb", `➕ <b>Новый адрес или очередь</b>\n\n${howTo(true)}`, { markup: chooseKb(true) });
+      await ctx.clear(uid, "screen");
+    }
+  } else if (data.startsWith("chg:")) {
+    const key = data.slice(4);
+    const sub = u.subs.find((s) => subKey(s) === key);
+    if (!sub) toast = "Этого адреса уже нет";
+    else {
+      u.replace = key; delete u.adding;
+      await ctx.saveUser(uid);
+      await ctx.put(uid, "kb", `✏️ <b>Меняем:</b> ${esc(subLabel(st, sub))}\n\nНа что поменять?\n${howTo(true)}`, { markup: chooseKb(true) });
+      await ctx.clear(uid, "screen");
+    }
+  } else if (data === "geo:ok") {
+    if (!u.geo) toast = "Это уже неактуально — отправь геолокацию ещё раз";
+    else {
+      const res = u.geo;
+      try {
+        const info = houseInfo((await ctx.dtek.houses(res.city, res.street))[res.house]);
+        await subscribeAddress(ctx, uid, res, info);
+      } catch (e: any) {
+        console.log("геолокация → подписка:", String(e?.message || e).slice(0, 200));
+        toast = "Сайт ДТЭК не ответил — попробуй ещё раз";
+      }
+    }
+  } else if (data === "geo:house") {
+    if (u.geo) { u.geoStreet = { city: u.geo.city, street: u.geo.street }; delete u.geo; await ctx.saveUser(uid); }
+    if (!u.geoStreet) toast = "Отправь геолокацию ещё раз";
+    else await edit(`✍️ Напиши номер дома на улице <b>${esc(streetLabel(u.geoStreet.city, u.geoStreet.street))}</b> — например <i>1а</i>.`);
   } else if (data.startsWith("del:")) {
     const key = data.slice(4);
     const i = u.subs.findIndex((s) => subKey(s) === key);
@@ -587,7 +735,10 @@ async function handleCallback(ctx: Ctx, cq: any) {
       await ctx.saveUser(uid);
       toast = `Удалил: ${subLabel(st, gone)}`.slice(0, 190);
     }
-    await edit(myText(st, uid), myKb(st, uid));
+    if (!u.subs.length) { // адресов не осталось — внизу снова выбор дома
+      await ctx.put(uid, "kb", `Адресов не осталось.\n\n${howTo(true)}`, { markup: chooseKb(false) });
+      await ctx.clear(uid, "screen");
+    } else await edit(myText(st, uid), myKb(st, uid));
   } else if (data.startsWith("set:")) {
     const s = (u.settings ||= {}), p = prefs(u);
     const what = data.slice(4);
