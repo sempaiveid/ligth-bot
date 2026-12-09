@@ -4,9 +4,11 @@ process.env.TELEGRAM_BOT_TOKEN = "fake";
 process.env.CRON_SECRET = "s3cret";
 import assert from "node:assert/strict";
 
-const SENT: { uid: string; text: string; silent: boolean; markup?: any; photos?: number; png?: Blob }[] = [];
+const SENT: { uid: string; text: string; silent: boolean; markup?: any; photos?: number; png?: Blob; id?: number }[] = [];
 const EDITS: { text: string; markup?: any }[] = [];
 const ANSWERS: string[] = [];
+const DELETED: number[] = [];
+let MID = 5000;
 const W: any = { fail: false, fact: null, calls: [] as string[], pages: 0, wx: false, wxCalls: 0 };
 const STREETS: Record<string, string[]> = {
   "м. Одеса": ["вул. Дерибасівська", "просп. Шевченка"],
@@ -36,6 +38,15 @@ globalThis.fetch = (async (input: any, init: any = {}) => {
     if (url.endsWith("/editMessageText")) EDITS.push({ text: p.text, markup: p.reply_markup });
     if (url.endsWith("/editMessageCaption")) EDITS.push({ text: "[подпись] " + p.caption, markup: p.reply_markup });
     if (url.endsWith("/answerCallbackQuery")) ANSWERS.push(p.text || "");
+    if (url.endsWith("/deleteMessages")) DELETED.push(...p.message_ids);
+    if (url.endsWith("/sendMessage") || url.endsWith("/sendPhoto")) {
+      const id = ++MID; SENT[SENT.length - 1].id = id;
+      return json({ ok: true, result: { message_id: id } });
+    }
+    if (url.endsWith("/sendMediaGroup")) {
+      const ids = files.map(() => ++MID); SENT[SENT.length - 1].id = ids[0];
+      return json({ ok: true, result: ids.map((message_id) => ({ message_id })) });
+    }
     return json({ ok: true, result: true });
   }
   if (url === "https://dtek.test/ua/shutdowns") {
@@ -86,7 +97,7 @@ const main = async () => {
   };
   let uidN = 0;
   const msg = (uid: number, text: string, name = "Аня") =>
-    ({ update_id: ++uidN, message: { chat: { id: uid, type: "private", first_name: name }, text } });
+    ({ update_id: ++uidN, message: { message_id: 100000 + uidN, chat: { id: uid, type: "private", first_name: name }, text } });
   const at = (d: string, h: number, m = 0) => setNow(localToMs(d, h, m));
   const say = async (uid: number, text: string, name?: string) => { SENT.length = 0; await bot.handleWebhook(msg(uid, text, name), store); return [...SENT]; };
   const tick = async (opts: any = {}) => { SENT.length = 0; await bot.tick({ store, ...opts }); return [...SENT]; };
@@ -103,9 +114,15 @@ const main = async () => {
   assert.ok(to(m, 111)[0].includes("Привет! Это свет-бот") && to(m, 111)[0].includes("Пришли адрес"));
   m = await say(111, "Лиманка Перлинна 1а");
   show("владелец: адрес", m);
-  // очередь 5.1 новая: сначала «Готово», следом — график с сайта ДТЭК
+  // очередь 5.1 новая: «ищу…» → «беру график…» → итог с картинкой; промежуточные сообщения и сам адрес убраны
   assert.ok(to(m, 111).some((t) => t.includes("Лиманка, Перлинна 1/А → очередь <b>5.1</b>") && t.includes("беру её график")), to(m, 111).join("\n"));
-  assert.ok(to(m, 111).some((t) => t.includes("График очереди 5.1") && t.includes("Сейчас по графику света нет до <b>14:30</b>")), to(m, 111).join("\n"));
+  const fin = m.filter((x) => x.uid === "111").pop()!;
+  assert.ok(fin.photos === 1 && fin.text.includes("Сейчас света нет</b> · до 14:30") && fin.text.includes("<blockquote>🔴 <b>10:30–14:30</b>"), fin.text);
+  assert.ok(JSON.stringify(fin.markup).includes("💡 Сегодня"), "у итогового сообщения — клавиатура");
+  const temps = m.filter((x) => x.uid === "111" && x !== fin).map((x) => x.id!);
+  assert.deepEqual(DELETED.filter((x) => temps.includes(x)).sort(), temps.sort(), "«ищу…» и «беру график…» должны быть удалены");
+  assert.ok(DELETED.includes(100000 + uidN), "сообщение с адресом убрано");
+  show("итог подписки", [fin]);
 
   // 2. Аня: пять /start → один ответ (в одной пачке — каждый вебхук отдельно, поэтому проверяем «привет» + владельцу уведомление)
   m = await say(222, "/start", "Аня");
@@ -221,9 +238,15 @@ const main = async () => {
   m = await say(2020, "Лиманка, Перлинна, 1а", "Тест");
   const ok = m.find((x) => x.text.includes("Готово"))!;
   assert.ok(ok.markup?.keyboard?.flat().some((b: any) => b.text === "💡 Сегодня"), "нет главной клавиатуры");
-  assert.match(ok.text, /<code>00<\/code> [🟩🟥🟧🟨]{12}/u);
+  assert.ok(ok.photos === 1 && ok.text.includes("<blockquote>") && !ok.text.includes("<code>00</code>"), ok.text);
   m = await say(2020, "💡 Сегодня");
-  assert.ok(m[0].text.includes("📅 <b>Сегодня") && m[0].text.includes("🟩 свет") && JSON.stringify(m[0].markup).includes("day:1"));
+  assert.ok(m[0].photos === 1 && m[0].text.includes("📅 <b>Сегодня</b>") && m[0].text.includes("<blockquote>") && JSON.stringify(m[0].markup).includes("day:1"), m[0].text);
+  // повторное «Сегодня»: прошлый ответ и нажатие кнопки удаляются
+  const prevId = m[0].id!;
+  DELETED.length = 0;
+  m = await say(2020, "💡 Сегодня");
+  assert.ok(DELETED.includes(prevId) && DELETED.includes(100000 + uidN), "старый ответ и нажатие должны удалиться: " + DELETED);
+  assert.ok(!DELETED.includes(ok.id!), "сообщение с клавиатурой не трогаем");
   let r = await cb(2020, "day:1");
   assert.ok(r.edits[0]?.text.includes("Завтра") && JSON.stringify(r.edits[0].markup).includes("• Завтра •"), JSON.stringify(r));
   m = await say(2020, "🏠 Мои адреса");
@@ -262,7 +285,8 @@ const main = async () => {
   m = await say(4041, "2.2", "Гена");
   show("новая очередь", m);
   assert.ok(to(m, 4041)[0].includes("Подписал на очередь 2.2") && to(m, 4041)[0].includes("беру её график"), to(m, 4041).join("\n"));
-  assert.ok(to(m, 4041)[1].includes("График очереди 2.2") && to(m, 4041)[1].includes("<code>00</code>"), to(m, 4041).join("\n"));
+  const f2 = m.filter((x) => x.uid === "4041")[1];
+  assert.ok(f2.photos === 1 && f2.text.includes("Подписал на очередь 2.2") && f2.text.includes("Отключений нет"), f2.text);
   assert.equal(W.pages, 1);
   m = await say(4042, "2.2", "Лена");
   assert.ok(to(m, 4042).length === 1 && to(m, 4042)[0].includes("📅"), to(m, 4042).join("\n"));

@@ -42,7 +42,14 @@ export const visibleLen = (html: string) =>
 export const CAPTION_MAX = 1024;
 
 export type SendOpts = { quiet?: boolean; markup?: any; photos?: Buffer[] };
-export type Sender = (uid: string, text: string, opts?: SendOpts) => Promise<boolean>;
+/** Отправляет и возвращает id отправленных сообщений (null — не получилось). */
+export type Sender = (uid: string, text: string, opts?: SendOpts) => Promise<number[] | null>;
+
+/** Удалить сообщения в чате (свои и, в личке, входящие). Старше 48 ч Telegram не даст — молча пропускаем. */
+export async function deleteMsgs(chatId: string | number, ids: number[]) {
+  const list = [...new Set(ids.filter((x) => Number.isInteger(x)))].slice(0, 100);
+  if (list.length) await tgSoft("deleteMessages", { chat_id: Number(chatId), message_ids: list });
+}
 
 /** Вызов Telegram без исключений (правка сообщения, ответ на кнопку): «не изменилось» — не ошибка. */
 export async function tgSoft(method: string, params: Record<string, any>): Promise<any> {
@@ -61,17 +68,19 @@ export function makeSender(onBlocked: (uid: string) => Promise<void>, log: [stri
     log.push([uid, text]);
     if (!TELEGRAM_TOKEN()) {
       console.log(`→ ${uid}\n${text}\n`);
-      return true;
+      return [];
     }
     const h = parts(now()).h;
     const silent = !!opts.quiet && (h >= 23 || h < 7);
     const markup = opts.markup ? { reply_markup: opts.markup } : {};
     const blocked = (e: any) => /blocked|deactivated|chat not found/i.test(String(e?.message));
+    const ids = (r: any): number[] => (Array.isArray(r) ? r : [r]).map((m) => m?.message_id).filter((x) => Number.isInteger(x));
+    let sent: number[] = [];
     const retry = async (fn: () => Promise<any>): Promise<any> => {
       let err: any = null;
       for (let attempt = 0; attempt < 3; attempt++) {
         try {
-          await fn();
+          sent = sent.concat(ids(await fn()));
           return null;
         } catch (e: any) {
           err = e;
@@ -91,19 +100,19 @@ export function makeSender(onBlocked: (uid: string) => Promise<void>, log: [stri
         : tgForm("sendMediaGroup", { chat_id: String(uid), disable_notification: String(silent),
           media: photos.map((_, i) => ({ type: "photo", media: `attach://p${i}` })) },
           Object.fromEntries(photos.map((p, i) => [`p${i}`, p]))));
-      if (!err && asCaption) return true;
+      if (!err && asCaption) return sent;
       if (err) {
         console.log("картинка не отправилась:", String(err?.message || err));
-        if (blocked(err)) { await onBlocked(uid); return false; }
+        if (blocked(err)) { await onBlocked(uid); return null; }
       }
     }
     const err = await retry(() => tg("sendMessage", {
       chat_id: Number(uid), text: text.slice(0, 4000), parse_mode: "HTML",
       link_preview_options: { is_disabled: true }, disable_notification: silent, ...markup,
     }));
-    if (!err) return true;
+    if (!err) return sent;
     console.log("не отправилось:", String(err?.message || err));
     if (blocked(err)) await onBlocked(uid);
-    return false;
+    return null;
   };
 }

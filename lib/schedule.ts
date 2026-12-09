@@ -80,18 +80,19 @@ export function relDay(d: string, todayDate: string): string {
 const cell = (a: string, b: string) =>
   a === "1" && b === "1" ? "🟩" : a === "0" && b === "0" ? "🟥" : a === "0" || b === "0" ? "🟧" : "🟨";
 
-/** Сутки цветными квадратами: 2 строки по 12 часов. */
+/** Сутки цветными квадратами: 3 строки по 8 часов (влезает даже при крупном шрифте). */
 export function bar(slots: string): string {
   const c: string[] = [];
   for (let h = 0; h < 24; h++) c.push(cell(slots[2 * h], slots[2 * h + 1]));
-  return `<code>00</code> ${c.slice(0, 12).join("")}\n<code>12</code> ${c.slice(12).join("")}`;
+  return [0, 8, 16].map((h) => `<code>${String(h).padStart(2, "0")}</code> ${c.slice(h, h + 8).join("")}`).join("\n");
 }
-export const LEGEND = "<i>🟩 свет · 🟥 нет света · 🟧 полчаса · 🟨 возможно</i>";
+export const LEGEND = "<i>🟩 есть · 🟥 нет · 🟧 полчаса · 🟨 возможно</i>";
 
-export function fmtDay(slots: string | null | undefined, d: string, todayDate: string, title = true): string {
+/** День списком отключений. withBar — ещё и квадратиками (когда к сообщению нет картинки). */
+export function fmtDay(slots: string | null | undefined, d: string, todayDate: string, title = true, withBar = true): string {
   const lines = title ? [`📅 <b>${dayTitle(d, todayDate)}</b>`] : [];
   if (!slots) return [...lines, "⏳ ДТЭК ещё не опубликовал график"].join("\n");
-  lines.push(bar(slots));
+  if (withBar) lines.push(bar(slots));
   const ivs = intervals(slots);
   const off = ivs.filter(([, , k]) => k === "0").reduce((a, [s, e]) => a + (e - s), 0) * 30;
   if (!off) lines.push("🟢 Отключений нет");

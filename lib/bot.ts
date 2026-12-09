@@ -6,11 +6,11 @@ import {
 import { AddressError, addrId, addrLabel, houseInfo, parseUserText, resolveText, type Resolved } from "./address";
 import { Dtek, SourceError } from "./dtek";
 import {
-  dayTitle, fmtDay, fmtDur, fmtEnd, groupDays, horizonOf, isUnscheduled, LEGEND, relDay, Sched, shortDay, showGroup,
-  timeline,
+  bar, dayTitle, fmtDay, fmtDur, fmtEnd, groupDays, horizonOf, intervals, isUnscheduled, LEGEND, relDay, Sched, shortDay,
+  showGroup, tIdx, timeline,
 } from "./schedule";
 import { getStore, type Store } from "./store";
-import { CAPTION_MAX, makeSender, tgSoft, visibleLen, type Sender } from "./telegram";
+import { CAPTION_MAX, deleteMsgs, makeSender, tgSoft, visibleLen, type Sender, type SendOpts } from "./telegram";
 import { addDays, diffDays, hhmm, localToMs, now, parts, today } from "./time";
 import { prewarmCard, renderCard, type CardData } from "./card";
 import { warmWeather, weatherText } from "./weather";
@@ -24,6 +24,7 @@ type Addr = Resolved & { group: string | null; home: string };
 type State = {
   users: Record<string, User>; addrs: Record<string, Addr>; gsched: Record<string, Sched>;
   meta: Record<string, string>; sent: Record<string, string>; pending: Record<string, string[]>;
+  msgs: Record<string, Record<string, number[]>>; // uid → слот → id сообщений бота (чтобы убирать старые)
 };
 
 const parseAll = <T>(h: Record<string, string>): Record<string, T> => {
@@ -35,11 +36,11 @@ const parseAll = <T>(h: Record<string, string>): Record<string, T> => {
 };
 
 async function loadState(store: Store): Promise<State> {
-  const all = await store.hgetallMany(["users", "addrs", "gsched", "meta", "sent", "pending"]);
-  const { users, addrs, gsched, meta, sent, pending } = all;
+  const all = await store.hgetallMany(["users", "addrs", "gsched", "meta", "sent", "pending", "msgs"]);
+  const { users, addrs, gsched, meta, sent, pending, msgs } = all;
   return {
     users: parseAll<User>(users), addrs: parseAll<Addr>(addrs), gsched: parseAll<Sched>(gsched),
-    meta: meta || {}, sent: sent || {}, pending: parseAll<string[]>(pending),
+    meta: meta || {}, sent: sent || {}, pending: parseAll<string[]>(pending), msgs: parseAll<Record<string, number[]>>(msgs),
   };
 }
 
@@ -53,8 +54,40 @@ class Ctx {
     this.send = makeSender(async (uid) => {
       delete this.st.users[uid];
       await this.store.hdel("users", uid);
+      await this.store.hdel("msgs", uid);
     }, this.log);
   }
+  /** Сообщения пользователя (нажатия кнопок), которые убрать, когда придёт ответ. */
+  incoming: Record<string, number[]> = {};
+  /**
+   * Отправить в «слот»: прошлое сообщение этого слота удаляется (и нажатие кнопки, на которое это ответ).
+   * Слоты: kb — сообщение с клавиатурой; screen — ответ на кнопку; temp — «ищу…»;
+   * power:<очередь> — напоминание/«свет включили»; sched:<очередь> — изменения графика; morning; addr:<адрес>.
+   */
+  async put(uid: string, slot: string, text: string, opts: SendOpts = {}): Promise<number[] | null> {
+    const ids = await this.send(uid, text, opts);
+    if (!ids) return null;
+    const m = (this.st.msgs[uid] ||= {});
+    const drop = [...(m[slot] || []), ...(this.incoming[uid] || [])];
+    delete this.incoming[uid];
+    m[slot] = ids;
+    await this.saveMsgs(uid);
+    await deleteMsgs(uid, drop.filter((x) => !ids.includes(x)));
+    return ids;
+  }
+  async clear(uid: string, ...slots: string[]) {
+    const m = this.st.msgs[uid];
+    const drop = slots.flatMap((sl) => m?.[sl] || []);
+    if (!drop.length) return;
+    for (const sl of slots) delete m[sl];
+    await this.saveMsgs(uid);
+    await deleteMsgs(uid, drop);
+  }
+  async flushIncoming() {
+    for (const [uid, ids] of Object.entries(this.incoming)) await deleteMsgs(uid, ids);
+    this.incoming = {};
+  }
+  saveMsgs = (uid: string) => this.store.hset("msgs", { [uid]: JSON.stringify(this.st.msgs[uid] || {}) });
   get fact(): any { return this.dtek.fact; }
   saveUser = (uid: string) => this.store.hset("users", { [uid]: JSON.stringify(this.st.users[uid]) });
   saveAddr = (aid: string) => this.store.hset("addrs", { [aid]: JSON.stringify(this.st.addrs[aid]) });
@@ -180,10 +213,46 @@ function welcomeText(st: State, uid: string): string {
     featuresText(), "", has ? myText(st, uid) : HOW_TO].join("\n");
 }
 
-function scheduleBlock(st: State, g: string, t: string): string {
+/** «📅 Сегодня · ср 09.12» */
+function dayHead(d: string, td: string): string {
+  const [a, b] = dayTitle(d, td).split(", ");
+  return b ? `📅 <b>${a}</b> · ${b}` : `📅 <b>${a}</b>`;
+}
+
+/** Отключения дня в рамке (цитата Telegram). */
+function dayQuote(slots: string | null | undefined): string {
+  if (!slots) return "<blockquote>⏳ ДТЭК ещё не опубликовал график</blockquote>";
+  const ivs = intervals(slots);
+  if (!ivs.length) return "<blockquote>🟢 Отключений нет — свет весь день</blockquote>";
+  const off = ivs.filter(([, , k]) => k === "0").reduce((a, [s, e]) => a + (e - s), 0) * 30;
+  const lines = ivs.map(([s, e, k]) => (k === "0"
+    ? `🔴 <b>${tIdx(s)}–${tIdx(e)}</b> · ${fmtDur((e - s) * 30)}`
+    : `🟡 ${tIdx(s)}–${tIdx(e)} · возможно`));
+  if (off) lines.push(`⏱ Всего без света: <b>${fmtDur(off)}</b>`);
+  return `<blockquote>${lines.join("\n")}</blockquote>`;
+}
+
+/** День: заголовок, (квадратики, если нет картинки), отключения в рамке. */
+const dayBlock = (slots: string | null | undefined, d: string, td: string, withBar: boolean) =>
+  [dayHead(d, td), withBar && slots ? bar(slots) : "", dayQuote(slots)].filter(Boolean).join("\n");
+
+function scheduleBlock(st: State, g: string, t: string, withBar = true): string {
   const sched = st.gsched[g] || {};
   const days = Object.keys(sched).sort().filter((d) => diffDays(d, t) >= 0);
-  return days.length ? days.map((d) => fmtDay(sched[d], d, t)).join("\n\n") : "⏳ Графика пока нет.";
+  return days.length ? days.map((d) => dayBlock(sched[d], d, t, withBar)).join("\n\n") : "⏳ Графика пока нет.";
+}
+
+/** «🟢 Сейчас свет есть · отключение в 21:00» / «🔴 Сейчас света нет · до 14:30, ещё 2 ч» */
+function nowStatus(st: State, g: string, t: number): string {
+  const td = today(t);
+  const tl = timeline(st.gsched[g] || {});
+  const cur = tl.find((x) => x.k === "0" && x.s <= t && t < x.e);
+  if (cur) return `🔴 <b>Сейчас света нет</b> · до ${fmtEnd(cur.e, td)}, ещё ${inWords(cur.e - t)}`;
+  const next = tl.find((x) => x.k === "0" && x.s > t);
+  if (!next) return "🟢 <b>Сейчас свет есть</b>";
+  const dd = diffDays(parts(next.s).date, td);
+  const when = dd === 0 ? `в ${hhmm(next.s)}` : dd === 1 ? `завтра в ${hhmm(next.s)}` : `${relDay(parts(next.s).date, td)} в ${hhmm(next.s)}`;
+  return `🟢 <b>Сейчас свет есть</b> · отключение ${when}`;
 }
 
 const currentOff = (st: State, g: string, t: number) =>
@@ -235,10 +304,17 @@ function statusText(st: State, uid: string, t: number): string {
   return lines.join("\n");
 }
 
-function dayText(st: State, uid: string, day: string, t: string): string {
-  const blocks = Object.entries(userGroups(st, uid)).map(([g, info]) =>
-    `${groupLine(g, info.labels)}\n${fmtDay(st.gsched[g]?.[day], day, t)}`);
-  return blocks.length ? blocks.join("\n\n") + `\n\n${LEGEND}` : "У тебя пока нет адресов.\n\n" + HOW_TO;
+/** «Сегодня»/«Завтра». withBar — когда картинки нет, добавить квадратики и легенду. */
+function dayText(st: State, uid: string, day: string, td: string, withBar = false): string {
+  const ug = Object.entries(userGroups(st, uid));
+  if (!ug.length) return "У тебя пока нет адресов.\n\n" + HOW_TO;
+  const t = now();
+  const blocks = ug.map(([g, info]) => {
+    const slots = st.gsched[g]?.[day];
+    return [groupLine(g, info.labels), day === td ? nowStatus(st, g, t) : "", withBar && slots ? bar(slots) : "", dayQuote(slots)]
+      .filter(Boolean).join("\n");
+  });
+  return [dayHead(day, td), ...blocks].join("\n\n") + (withBar ? `\n${LEGEND}` : "");
 }
 
 function settingsText(u: User): string {
@@ -251,16 +327,14 @@ function settingsText(u: User): string {
 const WD_FULL = ["Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота", "Воскресенье"];
 const MONTHS = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"];
 
-async function morningText(ctx: Ctx, uid: string, t: number): Promise<string> {
+async function morningText(ctx: Ctx, uid: string, t: number, withBar = false): Promise<string> {
   const st = ctx.st, p = parts(t), day = p.date;
-  const out = [`☀️ <b>Доброе утро!</b>\n${WD_FULL[p.wd]}, ${p.d} ${MONTHS[p.m - 1]}`];
+  const out = [`☀️ <b>Доброе утро!</b> · ${WD_FULL[p.wd]}, ${p.d} ${MONTHS[p.m - 1]}`];
   for (const [g, info] of Object.entries(userGroups(st, uid))) {
-    const tl = timeline(st.gsched[g] || {});
-    const cur = currentOff(st, g, t);
-    let body = groupLine(g, info.labels) + "\n" + fmtDay(st.gsched[g]?.[day], day, day, false);
-    body += "\n" + (cur ? `🔴 Сейчас света нет до <b>${fmtEnd(cur.e, day)}</b>` : nextLine(tl, t, t));
-    for (const aid of info.addrs) if (homeUnscheduled(st.addrs[aid])) body += `\n⚡ ${esc(st.addrs[aid].home.replace(/\|/g, " "))}`;
-    out.push(body);
+    const slots = st.gsched[g]?.[day];
+    const lines = [groupLine(g, info.labels), nowStatus(st, g, t), withBar && slots ? bar(slots) : "", dayQuote(slots)];
+    for (const aid of info.addrs) if (homeUnscheduled(st.addrs[aid])) lines.push(`⚡ ${esc(st.addrs[aid].home.replace(/\|/g, " "))}`);
+    out.push(lines.filter(Boolean).join("\n"));
   }
   out.push(await weatherText(ctx.store, userCity(st, uid), day, p.h));
   return out.join("\n\n");
@@ -292,9 +366,10 @@ function cardData(st: State, g: string, info: GInfo, t: number): CardData {
 }
 
 /** Картинки по всем очередям пользователя. Не получилось нарисовать — просто без картинок. */
-async function cardsFor(st: State, uid: string, t: number): Promise<Buffer[]> {
+async function cardsFor(st: State, uid: string, t: number, only?: string): Promise<Buffer[]> {
   try {
-    return await Promise.all(Object.entries(userGroups(st, uid)).map(([g, info]) => renderCard(cardData(st, g, info, t))));
+    return await Promise.all(Object.entries(userGroups(st, uid)).filter(([g]) => !only || g === only)
+      .map(([g, info]) => renderCard(cardData(st, g, info, t))));
   } catch (e: any) {
     console.log("картинка:", String(e?.message || e).slice(0, 300));
     return [];
@@ -312,61 +387,69 @@ async function ensureGroup(ctx: Ctx, g: string): Promise<boolean> {
   return true;
 }
 
-/** Подписка добавлена: шлём ответ сразу; если очередь новая — следом график, как только он придёт с сайта ДТЭК. */
+/** Подписка добавлена: одно сообщение с картинкой и графиком. Если очередь новая — пока берём график, висит «беру график…». */
 async function sendSubscribed(ctx: Ctx, uid: string, g: string, head: string, td: string) {
-  const body = () => {
-    const cur = currentOff(ctx.st, g, now());
-    const off = cur ? `🔴 Сейчас по графику света нет до <b>${fmtEnd(cur.e, td)}</b>\n\n` : "";
-    return `${off}${scheduleBlock(ctx.st, g, td)}\n\n${LEGEND}${doneTail}`;
-  };
-  if (ctx.st.gsched[g]) return void (await ctx.send(uid, head + body(), { markup: MAIN_KB }));
-  await ctx.send(uid, `${head}⏳ На очередь ${showGroup(g)} ещё никто не подписан — беру её график с сайта ДТЭК…`, { markup: MAIN_KB });
-  if (await ensureGroup(ctx, g)) {
-    await ctx.send(uid, `📅 <b>График очереди ${showGroup(g)}</b>\n\n${body()}`);
-  } else {
-    await ctx.send(uid, "⏳ Сайт ДТЭК сейчас не отвечает. Подписку сохранил — график пришлю после ближайшей проверки (она раз в 15 минут).");
+  if (!ctx.st.gsched[g]) {
+    await ctx.put(uid, "temp", `${head}⏳ На очередь ${showGroup(g)} ещё никто не подписан — беру её график с сайта ДТЭК…`);
+    if (!(await ensureGroup(ctx, g))) {
+      await ctx.put(uid, "kb", `${head}⏳ Сайт ДТЭК сейчас не отвечает. Подписку сохранил — график пришлю после ближайшей проверки (она раз в 15 минут).`,
+        { markup: MAIN_KB });
+      return void (await ctx.clear(uid, "temp", "screen"));
+    }
   }
+  const t = now();
+  const photos = await cardsFor(ctx.st, uid, t, g);
+  await ctx.put(uid, "kb", `${head}${nowStatus(ctx.st, g, t)}\n\n${scheduleBlock(ctx.st, g, td, !photos.length)}${doneTail}`,
+    { markup: MAIN_KB, photos });
+  await ctx.clear(uid, "temp", "screen");
 }
 
-const doneTail = "\n\n✨ Готово — дальше я пишу сам. Кнопки внизу: график, статус, погода, настройки.";
+const doneTail = "\n\n✨ <i>Дальше я пишу сам: предупрежу заранее и скажу, когда включат свет. Кнопки — внизу.</i>";
 
 async function addSubscription(ctx: Ctx, uid: string, text: string, fromPending = false) {
   const st = ctx.st, u = st.users[uid];
   const p = parseUserText(text);
   if (!p || p.kind === "need_house") {
-    return void (await ctx.send(uid, (p ? "🤔 Не хватает номера дома.\n\n" : "🤔 Не понял.\n\n") + HOW_TO, { markup: startKb() }));
+    return void (await ctx.put(uid, "screen", (p ? "🤔 Не хватает номера дома.\n\n" : "🤔 Не понял.\n\n") + HOW_TO, { markup: startKb() }));
   }
   if (p.kind === "ask_sub") {
-    return void (await ctx.send(uid, `Уточни подгруппу очереди ${p.n}:`, {
+    return void (await ctx.put(uid, "screen", `Уточни подгруппу очереди ${p.n}:`, {
       markup: inline([[{ text: `${p.n}.1`, data: `q:${p.n}.1` }, { text: `${p.n}.2`, data: `q:${p.n}.2` }]]),
     }));
   }
-  if (u.subs.length >= MAX_SUBS) return void (await ctx.send(uid, `Можно до ${MAX_SUBS} адресов. Удали лишний в «${BTN.my}».`));
+  if (u.subs.length >= MAX_SUBS) return void (await ctx.put(uid, "screen", `Можно до ${MAX_SUBS} адресов. Удали лишний в «${BTN.my}».`));
   const t = now(), td = today(t);
   if (p.kind === "group") {
-    if (u.subs.some((s) => s.group === p.group)) return void (await ctx.send(uid, `Очередь ${showGroup(p.group)} уже есть в «${BTN.my}».`));
+    if (u.subs.some((s) => s.group === p.group)) return void (await ctx.put(uid, "screen", `Очередь ${showGroup(p.group)} уже есть в «${BTN.my}».`));
     u.subs.push({ group: p.group, since: t });
     await ctx.saveUser(uid);
     return void (await sendSubscribed(ctx, uid, p.group, `✅ <b>Подписал на очередь ${showGroup(p.group)}</b>\n\n`, td));
   }
-  if (!fromPending) await ctx.send(uid, "🔎 Ищу адрес в базе ДТЭК…");
+  if (!fromPending) await ctx.put(uid, "temp", "🔎 Ищу адрес в базе ДТЭК…");
   let res: Resolved, info;
   try {
     res = await resolveText(ctx.dtek, p.city, p.street, p.house); // справочник и дома — из кэша в базе, если есть
     info = houseInfo((await ctx.dtek.houses(res.city, res.street))[res.house]);
   } catch (e: any) {
-    if (e instanceof AddressError) return void (await ctx.send(uid, `🤔 ${esc(e.message)}\n\n${HOW_TO}`, { markup: startKb() }));
+    if (e instanceof AddressError) {
+      await ctx.put(uid, "screen", `🤔 ${esc(e.message)}\n\n${HOW_TO}`, { markup: startKb() });
+      return void (await ctx.clear(uid, "temp"));
+    }
     console.log("поиск адреса:", String(e?.message || e).slice(0, 300));
     if (!fromPending) {
       const pend = [...(st.pending[uid] || []), text];
       st.pending[uid] = pend;
       await ctx.store.hset("pending", { [uid]: JSON.stringify(pend) });
-      await ctx.send(uid, "⏳ Сайт ДТЭК сейчас не отвечает. Адрес запомнил — проверю при следующей проверке графика и напишу.");
+      await ctx.put(uid, "screen", "⏳ Сайт ДТЭК сейчас не отвечает. Адрес запомнил — проверю при следующей проверке графика и напишу.");
+      await ctx.clear(uid, "temp");
     }
     return;
   }
   const aid = addrId(res);
-  if (u.subs.some((s) => s.addr === aid)) return void (await ctx.send(uid, `Этот адрес уже есть: ${esc(addrLabel(res))}.`));
+  if (u.subs.some((s) => s.addr === aid)) {
+    await ctx.put(uid, "screen", `Этот адрес уже есть: ${esc(addrLabel(res))}.`);
+    return void (await ctx.clear(uid, "temp"));
+  }
   const g = info.groups[0] || null;
   const sig = info.subType ? [info.subType, info.start, info.end].join("|") : "";
   st.addrs[aid] = { ...res, group: g, home: sig };
@@ -375,8 +458,9 @@ async function addSubscription(ctx: Ctx, uid: string, text: string, fromPending 
   await ctx.saveUser(uid);
   const label = esc(addrLabel(res));
   if (!g) {
-    return void (await ctx.send(uid, `✅ Добавил <b>${label}</b>.\nДТЭК не относит этот дом ни к одной очереди — по графику его ` +
-      "не отключают. Если появится внеплановое отключение, сообщу.", { markup: MAIN_KB }));
+    await ctx.put(uid, "kb", `✅ Добавил <b>${label}</b>.\nДТЭК не относит этот дом ни к одной очереди — по графику его ` +
+      "не отключают. Если появится внеплановое отключение, сообщу.", { markup: MAIN_KB });
+    return void (await ctx.clear(uid, "temp", "screen"));
   }
   let msg = `✅ <b>Готово!</b>\n🏠 ${label} → очередь <b>${showGroup(g)}</b>\n\n`;
   if (sig && isUnscheduled(info.subType)) msg += `⚡ ${esc(sig.replace(/\|/g, " "))}\n\n`;
@@ -403,6 +487,7 @@ async function handleMessage(ctx: Ctx, msg: any) {
   if (chat.type !== "private" || !chat.id) return;
   const uid = String(chat.id), text = String(msg.text || "").trim();
   if (!text) return;
+  if (Number.isInteger(msg.message_id)) ctx.incoming[uid] = [msg.message_id]; // уберём, когда придёт ответ
   if (!st.users[uid]) {
     st.users[uid] = { name: personName(chat), subs: [], joined: now() };
     await ctx.saveUser(uid);
@@ -414,37 +499,47 @@ async function handleMessage(ctx: Ctx, msg: any) {
   const t = now(), td = today(t);
   const needsSubs = ["/today", "/tomorrow", "/status", "/morning"].includes(cmd);
   if (needsSubs && !u.subs.length) {
-    if (!ctx.prompted.has(uid)) { await ctx.send(uid, "У тебя пока нет адресов.\n\n" + HOW_TO, { markup: startKb() }); ctx.prompted.add(uid); }
+    if (!ctx.prompted.has(uid)) { await ctx.put(uid, "screen", "У тебя пока нет адресов.\n\n" + HOW_TO, { markup: startKb() }); ctx.prompted.add(uid); }
     return;
   }
   switch (true) {
     case cmd === "/start":
       if (ctx.prompted.has(uid) && !u.subs.length) return;
       ctx.prompted.add(uid);
-      return void (await ctx.send(uid, welcomeText(st, uid), { markup: u.subs.length ? MAIN_KB : startKb() }));
-    case cmd === "/help": return void (await ctx.send(uid, HELP, { markup: MAIN_KB }));
-    case cmd === "/my" || cmd === "/list": return void (await ctx.send(uid, myText(st, uid), { markup: myKb(st, uid) }));
-    case cmd === "/settings": return void (await ctx.send(uid, settingsText(u), { markup: settingsKb(u) }));
+      if (u.subs.length) { await ctx.put(uid, "kb", welcomeText(st, uid), { markup: MAIN_KB }); return void (await ctx.clear(uid, "screen")); }
+      return void (await ctx.put(uid, "screen", welcomeText(st, uid), { markup: startKb() }));
+    case cmd === "/help": await ctx.put(uid, "kb", HELP, { markup: MAIN_KB }); return void (await ctx.clear(uid, "screen"));
+    case cmd === "/my" || cmd === "/list": return void (await ctx.put(uid, "screen", myText(st, uid), { markup: myKb(st, uid) }));
+    case cmd === "/settings": return void (await ctx.put(uid, "screen", settingsText(u), { markup: settingsKb(u) }));
     case cmd.startsWith("/del"): {
       const n = Number(cmd.slice(4) || text.split(/\s+/)[1] || "");
+      let done = "";
       if (Number.isInteger(n) && n >= 1 && n <= u.subs.length) {
         const [gone] = u.subs.splice(n - 1, 1);
         await ctx.saveUser(uid);
-        await ctx.send(uid, `🗑 Удалил: ${esc(subLabel(st, gone))}`);
+        done = `🗑 Удалил: ${esc(subLabel(st, gone))}\n\n`;
       }
-      return void (await ctx.send(uid, myText(st, uid), { markup: myKb(st, uid) }));
+      return void (await ctx.put(uid, "screen", done + myText(st, uid), { markup: myKb(st, uid) }));
     }
     case cmd === "/stop":
       delete st.users[uid];
       await ctx.store.hdel("users", uid);
-      return void (await ctx.send(uid, "👋 Отписал от всех уведомлений. Чтобы вернуться — нажми /start.", { markup: { remove_keyboard: true } }));
-    case cmd === "/today": return void (await ctx.send(uid, dayText(st, uid, td, td), { markup: dayKb(0), photos: await cardsFor(st, uid, t) }));
-    case cmd === "/tomorrow":
-      return void (await ctx.send(uid, dayText(st, uid, addDays(td, 1), td), { markup: dayKb(1), photos: await cardsFor(st, uid, t) }));
-    case cmd === "/status": return void (await ctx.send(uid, statusText(st, uid, t)));
-    case cmd === "/weather": return void (await ctx.send(uid, await weatherText(ctx.store, userCity(st, uid), td, parts(t).h)));
-    case cmd === "/morning": return void (await ctx.send(uid, await morningText(ctx, uid, t), { photos: await cardsFor(st, uid, t) }));
-    case cmd.startsWith("/"): return void (await ctx.send(uid, HELP, { markup: u.subs.length ? MAIN_KB : startKb() }));
+      await ctx.put(uid, "kb", "👋 Отписал от всех уведомлений. Чтобы вернуться — нажми /start.", { markup: { remove_keyboard: true } });
+      return void (await ctx.clear(uid, "screen", "temp"));
+    case cmd === "/today" || cmd === "/tomorrow": {
+      const sel = cmd === "/tomorrow" ? 1 : 0;
+      const photos = await cardsFor(st, uid, t);
+      return void (await ctx.put(uid, "screen", dayText(st, uid, addDays(td, sel), td, !photos.length), { markup: dayKb(sel), photos }));
+    }
+    case cmd === "/status": return void (await ctx.put(uid, "screen", statusText(st, uid, t)));
+    case cmd === "/weather": return void (await ctx.put(uid, "screen", await weatherText(ctx.store, userCity(st, uid), td, parts(t).h)));
+    case cmd === "/morning": {
+      const photos = await cardsFor(st, uid, t);
+      return void (await ctx.put(uid, "screen", await morningText(ctx, uid, t, !photos.length), { photos }));
+    }
+    case cmd.startsWith("/"):
+      if (u.subs.length) { await ctx.put(uid, "kb", HELP, { markup: MAIN_KB }); return void (await ctx.clear(uid, "screen")); }
+      return void (await ctx.put(uid, "screen", HELP, { markup: startKb() }));
     default: return addSubscription(ctx, uid, text);
   }
 }
@@ -467,20 +562,23 @@ async function handleCallback(ctx: Ctx, cq: any) {
   const t = now(), td = today(t);
   if (data.startsWith("day:")) {
     const sel = data === "day:1" ? 1 : 0;
-    const body = dayText(st, uid, sel ? addDays(td, 1) : td, td);
-    if (cq.message?.photo && visibleLen(body) <= CAPTION_MAX) {
+    const photo = !!cq.message?.photo;
+    // текст без картинки рядом (картинку не удалось нарисовать) — с квадратиками; после альбома картинок — без
+    const withPics = photo || (ctx.st.msgs[uid]?.screen?.length || 0) > 1;
+    const body = dayText(st, uid, sel ? addDays(td, 1) : td, td, !withPics);
+    if (photo && visibleLen(body) <= CAPTION_MAX) {
       await tgSoft("editMessageCaption", { chat_id: chatId, message_id: mid, caption: body, parse_mode: "HTML", reply_markup: dayKb(sel) });
-    } else if (cq.message?.photo) {
-      await ctx.send(uid, body, { markup: dayKb(sel) });
+    } else if (photo) {
+      await ctx.put(uid, "screen", body, { markup: dayKb(sel) });
     } else {
       await edit(body, dayKb(sel));
     }
   } else if (data === "pick") {
-    await ctx.send(uid, "🔢 <b>Выбери свою очередь</b>\n<i>Её можно узнать на сайте ДТЭК или просто прислать мне адрес.</i>", { markup: queueKb() });
+    await ctx.put(uid, "screen", "🔢 <b>Выбери свою очередь</b>\n<i>Её можно узнать на сайте ДТЭК или просто прислать мне адрес.</i>", { markup: queueKb() });
   } else if (data.startsWith("q:")) {
     await addSubscription(ctx, uid, data.slice(2));
   } else if (data === "add") {
-    await ctx.send(uid, HOW_TO);
+    await ctx.put(uid, "screen", HOW_TO);
   } else if (data.startsWith("del:")) {
     const key = data.slice(4);
     const i = u.subs.findIndex((s) => subKey(s) === key);
@@ -528,7 +626,7 @@ async function refreshAddresses(ctx: Ctx) {
       a.group = newg; changed = true;
       await ensureGroup(ctx, newg);
       for (const uid of addrUsers(st, aid)) {
-        await ctx.send(uid, `🔀 <b>Дом перевели в другую очередь</b>\n🏠 ${esc(addrLabel(a))}\n${showGroup(old)} → <b>${showGroup(newg)}</b>\n\n${scheduleBlock(st, newg, today())}`);
+        await ctx.put(uid, `addr:${aid}`, `🔀 <b>Дом перевели в другую очередь</b>\n🏠 ${esc(addrLabel(a))}\n${showGroup(old)} → <b>${showGroup(newg)}</b>\n\n${scheduleBlock(st, newg, today())}`);
       }
     } else if (newg && newg !== a.group) { a.group = newg; changed = true; }
     const sig = info.subType ? [info.subType, info.start, info.end].join("|") : "";
@@ -541,7 +639,7 @@ async function refreshAddresses(ctx: Ctx) {
       } else if (!sig && prev && isUnscheduled(prev.split("|")[0])) {
         text = `💡 <b>Внеплановое отключение закончилось</b>\n🏠 ${esc(addrLabel(a))}\n<i>ДТЭК больше не показывает его по адресу.</i>`;
       }
-      if (text) for (const uid of addrUsers(st, aid)) await ctx.send(uid, text);
+      if (text) for (const uid of addrUsers(st, aid)) await ctx.put(uid, `addr:${aid}`, text);
       a.home = sig; changed = true;
     }
     if (changed) await ctx.saveAddr(aid);
@@ -561,7 +659,7 @@ async function refreshSchedules(ctx: Ctx) {
       st.gsched[g] = fresh;
       await ctx.saveGroup(g);
       for (const [uid, info] of Object.entries(subscribers(st, g))) {
-        await ctx.send(uid, `📅 <b>График очереди ${showGroup(g)}</b>\n${groupLine(g, info.labels)}\n\n${scheduleBlock(st, g, td)}\n\n${LEGEND}`);
+        await ctx.put(uid, `sched:${g}`, `📬 <b>График очереди ${showGroup(g)}</b>\n${groupLine(g, info.labels)}\n\n${scheduleBlock(st, g, td)}\n${LEGEND}`);
       }
       continue;
     }
@@ -573,9 +671,9 @@ async function refreshSchedules(ctx: Ctx) {
       if (old === slots) continue;
       dirty = true;
       const head = old == null ? (d === addDays(td, 1) ? "📬 <b>Вышел график на завтра</b>" : "📬 <b>Новый график</b>") : "🔄 <b>ДТЭК изменил график</b>";
-      const tail = old == null ? "" : `\n<blockquote>было: ${shortDay(old)}</blockquote>`;
+      const tail = old == null ? "" : `\n<i>было: ${shortDay(old)}</i>`;
       for (const [uid, info] of Object.entries(subscribers(st, g))) {
-        await ctx.send(uid, `${head}\n${groupLine(g, info.labels)}\n\n${fmtDay(slots, d, td)}${tail}${updLine}`);
+        await ctx.put(uid, `sched:${g}`, `${head}\n${groupLine(g, info.labels)}\n\n${dayBlock(slots, d, td, true)}${tail}${updLine}`);
       }
     }
     for (const d of Object.keys(sched)) if (diffDays(d, td) < -1) { delete sched[d]; dirty = true; }
@@ -606,7 +704,7 @@ function morningDue(u: User, uid: string, t: number, sent: Record<string, string
   return due;
 }
 
-type Ev = { due: number; kind: "rem" | "on" | "morning"; uid: string; g?: string; key: string; run: () => Promise<string> };
+type Ev = { due: number; kind: "rem" | "on" | "morning"; uid: string; g?: string; key: string; run: (withBar: boolean) => Promise<string> };
 
 function pendingEvents(ctx: Ctx, t: number): Ev[] {
   const st = ctx.st, ev: Ev[] = [];
@@ -632,7 +730,7 @@ function pendingEvents(ctx: Ctx, t: number): Ev[] {
   }
   for (const [uid, u] of Object.entries(st.users)) {
     const due = morningDue(u, uid, t, st.sent);
-    if (due != null) ev.push({ due, kind: "morning", uid, key: `${uid}|morning|${today(t)}`, run: () => morningText(ctx, uid, now()) });
+    if (due != null) ev.push({ due, kind: "morning", uid, key: `${uid}|morning|${today(t)}`, run: (withBar) => morningText(ctx, uid, now(), withBar) });
   }
   return ev.sort((a, b) => a.due - b.due);
 }
@@ -645,8 +743,9 @@ async function sendDue(ctx: Ctx, t: number) {
     if (!(await ctx.store.hsetnx("sent", e.key, String(t)))) continue; // уже отправил другой запуск
     ctx.st.sent[e.key] = String(t);
     const quiet = e.kind !== "morning" && prefs(ctx.st.users[e.uid]).quiet;
-    const photos = e.kind === "morning" ? await cardsFor(ctx.st, e.uid, now()) : undefined;
-    const ok = await ctx.send(e.uid, await e.run(), { quiet, photos });
+    const photos = e.kind === "morning" ? await cardsFor(ctx.st, e.uid, now()) : [];
+    const slot = e.kind === "morning" ? "morning" : `power:${e.g}`;
+    const ok = await ctx.put(e.uid, slot, await e.run(!photos.length), { quiet, photos });
     if (!ok) { await ctx.store.hdel("sent", e.key); delete ctx.st.sent[e.key]; }
   }
   const cutoff = t - 2 * 86400e3;
@@ -699,7 +798,10 @@ export async function tick(opts: { force?: boolean; morningNow?: boolean; store?
       }
     }
     if (opts.morningNow) {
-      for (const [uid, u] of Object.entries(st.users)) if (u.subs?.length) await ctx.send(uid, await morningText(ctx, uid, t), { photos: await cardsFor(st, uid, t) });
+      for (const [uid, u] of Object.entries(st.users)) if (u.subs?.length) {
+        const photos = await cardsFor(st, uid, t);
+        await ctx.put(uid, "morning", await morningText(ctx, uid, t, !photos.length), { photos });
+      }
     }
     await sendDue(ctx, t);
     const cities = [...new Set(Object.keys(st.users).filter((uid) => st.users[uid].subs?.length).map((uid) => userCity(st, uid)))];
@@ -725,6 +827,7 @@ export async function handleWebhook(update: any, store: Store = getStore()) {
   try {
     if (update?.callback_query) await handleCallback(ctx, update.callback_query);
     else if (update?.message) await handleMessage(ctx, update.message);
+    await ctx.flushIncoming();
   } finally {
     await ctx.dtek.close();
   }
