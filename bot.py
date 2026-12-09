@@ -27,6 +27,7 @@ import importlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -174,7 +175,7 @@ class HttpSource:
         pass
 
 
-def ensure_playwright():
+def ensure_playwright(need_browser: bool = True, deps: bool = False):
     try:
         importlib.import_module("playwright.sync_api")
     except ImportError:
@@ -183,10 +184,11 @@ def ensure_playwright():
         if subprocess.run(cmd).returncode != 0:
             subprocess.run(cmd + ["--break-system-packages"], check=True)
         importlib.invalidate_caches()
-    inst = [sys.executable, "-m", "playwright", "install", "chromium"]
-    if env("GITHUB_ACTIONS") == "true":
-        inst.insert(4, "--with-deps")
-    subprocess.run(inst, check=True, stdout=subprocess.DEVNULL)
+    if need_browser:
+        inst = [sys.executable, "-m", "playwright", "install", "chromium"]
+        if deps and env("GITHUB_ACTIONS") == "true":
+            inst.insert(4, "--with-deps")
+        subprocess.run(inst, check=True, stdout=subprocess.DEVNULL)
 
 
 JS_AJAX = """async ([url, body, token]) => {
@@ -206,10 +208,17 @@ class BrowserSource:
         self.csrf = ""
 
     def load(self) -> dict:
-        ensure_playwright()
+        args = ["--disable-blink-features=AutomationControlled"]
+        chrome = shutil.which("google-chrome") or shutil.which("google-chrome-stable")
+        ensure_playwright(need_browser=not chrome)
         from playwright.sync_api import sync_playwright
         self.pw = sync_playwright().start()
-        self.browser = self.pw.chromium.launch(headless=True, args=["--disable-blink-features=AutomationControlled"])
+        try:
+            self.browser = (self.pw.chromium.launch(headless=True, channel="chrome", args=args) if chrome
+                            else self.pw.chromium.launch(headless=True, args=args))
+        except Exception:  # нет системного Chrome / библиотек — ставим Chromium
+            ensure_playwright(need_browser=True, deps=True)
+            self.browser = self.pw.chromium.launch(headless=True, args=args)
         ctx = self.browser.new_context(user_agent=UA, locale="uk-UA", timezone_id="Europe/Kyiv")
         self.page = ctx.new_page()
         self.page.goto(BASE + "/ua/shutdowns", wait_until="domcontentloaded", timeout=90_000)
@@ -1436,6 +1445,8 @@ def run_once() -> int:
         if not state["users"] and not updates:
             log("пока никто не подписан")
             return 0
+        handle_batch(ctx, updates)  # команды — сразу из сохранённого графика; адреса сами откроют сайт
+        save_state(state)
         if dtek.ready():
             if state.get("fail", 0) >= FAIL_ALERT_AFTER:
                 out.owner("✅ Снова получаю график ДТЭК.")
@@ -1456,7 +1467,6 @@ def run_once() -> int:
                           "графику. Проверь вручную: dtek-oem.com.ua/ua/shutdowns\n"
                           f"<i>{html.escape(dtek.err or '')[:300]}</i>")
         save_state(state)
-        handle_batch(ctx, updates)
         if env("MORNING_NOW").lower() == "true":  # кнопка в Actions: прислать сводку сейчас
             for uid, u in state["users"].items():
                 if u.get("subs"):
