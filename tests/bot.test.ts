@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 const SENT: { uid: string; text: string; silent: boolean; markup?: any }[] = [];
 const EDITS: { text: string; markup?: any }[] = [];
 const ANSWERS: string[] = [];
-const W: any = { fail: false, fact: null, calls: [] as string[] };
+const W: any = { fail: false, fact: null, calls: [] as string[], pages: 0, wx: false, wxCalls: 0 };
 const STREETS: Record<string, string[]> = {
   "м. Одеса": ["вул. Дерибасівська", "просп. Шевченка"],
   "с. Лиманка": ["вул. Перлинна", "вул. Архітекторська"],
@@ -30,6 +30,7 @@ globalThis.fetch = (async (input: any, init: any = {}) => {
     return json({ ok: true, result: true });
   }
   if (url === "https://dtek.test/ua/shutdowns") {
+    W.pages++;
     if (W.fail) return new Response("Forbidden", { status: 403 });
     return new Response(`<html><meta name="csrf-token" content="tok"><script>DisconSchedule.fact = ${JSON.stringify(W.fact)}\n</script>`,
       { headers: { "set-cookie": "sess=abc; Path=/" } });
@@ -41,6 +42,13 @@ globalThis.fetch = (async (input: any, init: any = {}) => {
     W.calls.push(f.method);
     if (f.method === "getStreets") return json({ result: true, streets: STREETS });
     return json({ result: true, data: structuredClone(HOUSES[`${f["data[0][value]"]}|${f["data[1][value]"]}`] || {}) });
+  }
+  if (url.includes("api.open-meteo.com/v1/forecast") && W.wx) {
+    W.wxCalls++;
+    const day = new URL(url).searchParams.get("start_date");
+    return json({ daily: { weather_code: [1], temperature_2m_min: [-3], temperature_2m_max: [4], precipitation_sum: [0],
+      precipitation_probability_max: [10], wind_speed_10m_max: [5], wind_gusts_10m_max: [9],
+      sunrise: [`${day}T07:40`], sunset: [`${day}T16:15`] }, hourly: { time: [], temperature_2m: [], precipitation_probability: [] } });
   }
   if (url.includes("open-meteo")) throw new Error("нет сети в тесте");
   throw new Error("неожиданный запрос " + url);
@@ -86,7 +94,9 @@ const main = async () => {
   assert.ok(to(m, 111)[0].includes("Привет! Это свет-бот") && to(m, 111)[0].includes("Пришли адрес"));
   m = await say(111, "Лиманка Перлинна 1а");
   show("владелец: адрес", m);
-  assert.ok(to(m, 111).some((t) => t.includes("Лиманка, Перлинна 1/А → очередь <b>5.1</b>") && t.includes("Сейчас по графику света нет до <b>14:30</b>")));
+  // очередь 5.1 новая: сначала «Готово», следом — график с сайта ДТЭК
+  assert.ok(to(m, 111).some((t) => t.includes("Лиманка, Перлинна 1/А → очередь <b>5.1</b>") && t.includes("беру её график")), to(m, 111).join("\n"));
+  assert.ok(to(m, 111).some((t) => t.includes("График очереди 5.1") && t.includes("Сейчас по графику света нет до <b>14:30</b>")), to(m, 111).join("\n"));
 
   // 2. Аня: пять /start → один ответ (в одной пачке — каждый вебхук отдельно, поэтому проверяем «привет» + владельцу уведомление)
   m = await say(222, "/start", "Аня");
@@ -228,6 +238,46 @@ const main = async () => {
   assert.ok(m[0].text.includes("Что сейчас") && (m[0].text.includes("через") || m[0].text.includes("ещё")), m[0].text);
   show("статус", m);
   r = await cb(9999, "day:0"); assert.equal(r.answers[0], "Нажми /start");
+
+  // 16. Ответы берут график только из базы — сайт ДТЭК не трогают
+  W.pages = 0; W.calls.length = 0;
+  for (const b of ["💡 Сегодня", "📅 Завтра", "📊 Сейчас", "🏠 Мои адреса"]) await say(2020, b);
+  m = await say(4040, "5.1", "Ира");
+  assert.ok(to(m, 4040).length === 1 && to(m, 4040)[0].includes("Подписал на очередь 5.1") && to(m, 4040)[0].includes("📅"), to(m, 4040).join("\n"));
+  assert.equal(W.pages + W.calls.length, 0, "ответы не должны ходить на сайт ДТЭК");
+  assert.ok(!("fact" in (await store.hgetall("meta"))), "весь график ДТЭК в базе не храним");
+  const tracked = Object.keys(await store.hgetall("gsched")).sort();
+  assert.ok(!tracked.includes("2.2") && !tracked.includes("GPV2.2"), "очередь без подписчиков в базе не нужна: " + tracked);
+
+  // 17. Новая очередь: ответ сразу, график — следом (один раз с сайта ДТЭК), дальше — из базы
+  m = await say(4041, "2.2", "Гена");
+  show("новая очередь", m);
+  assert.ok(to(m, 4041)[0].includes("Подписал на очередь 2.2") && to(m, 4041)[0].includes("беру её график"), to(m, 4041).join("\n"));
+  assert.ok(to(m, 4041)[1].includes("График очереди 2.2") && to(m, 4041)[1].includes("<code>00</code>"), to(m, 4041).join("\n"));
+  assert.equal(W.pages, 1);
+  m = await say(4042, "2.2", "Лена");
+  assert.ok(to(m, 4042).length === 1 && to(m, 4042)[0].includes("📅"), to(m, 4042).join("\n"));
+  assert.equal(W.pages, 1, "вторая подписка на ту же очередь — из базы");
+
+  // 18. Новая очередь, когда сайт лежит → график придёт после проверки
+  W.fail = true;
+  m = await say(4043, "1.1", "Оксана");
+  assert.ok(to(m, 4043).some((t) => t.includes("не отвечает") && t.includes("после ближайшей проверки")), to(m, 4043).join("\n"));
+  W.fail = false;
+  at(D2, 9, 20); m = await tick();
+  assert.ok(to(m, 4043).some((t) => t.includes("График очереди 1.1")), JSON.stringify(to(m, 4043)));
+  assert.ok(!to(m, 4041).some((t) => t.includes("График очереди")), "старым подписчикам повторно не шлём");
+
+  // 19. Погода: проверка кладёт прогноз в базу, ответ берёт его оттуда
+  W.wx = true; W.wxCalls = 0;
+  at(D2, 9, 40); await tick();
+  const fetched = W.wxCalls;
+  assert.ok(fetched >= 1, "проверка должна обновить прогноз");
+  m = await say(2020, "🌤 Погода");
+  assert.ok(m[0].text.includes("Погода") && m[0].text.includes("от −3° до +4°"), m[0].text);
+  assert.equal(W.wxCalls, fetched, "ответ «Погода» — из базы");
+  at(D2, 9, 55); await tick();
+  assert.equal(W.wxCalls, fetched, "прогноз моложе часа не перекачиваем");
   console.log("\nNEXT-ВЕРСИЯ: ВСЁ ОК");
 };
 main().catch((e) => { console.error(e); process.exit(1); });

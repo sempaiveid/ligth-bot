@@ -44,16 +44,42 @@ async function place(store: Store, city: string): Promise<[number, number, strin
 
 const temp = (x: number) => { const v = Math.round(x); return v > 0 ? `+${v}°` : v < 0 ? `−${-v}°` : "0°"; };
 
-export async function weatherText(store: Store, city: string, day: string, fromHour = 0): Promise<string> {
+// Прогноз хранится в базе (хэш "wx", поле "<город>|<день>"). Проверка раз в 15 минут обновляет его раз в час,
+// поэтому ответы на «Погода» и утренняя сводка берут его из базы, а не с Open-Meteo.
+const WX_REFRESH_MIN = 60, WX_MAX_AGE_MIN = 180;
+
+async function forecast(store: Store, city: string, day: string, maxAgeMin: number): Promise<{ w: any; name: string }> {
   const [lat, lon, name] = await place(store, city);
-  let w: any;
+  const field = `${normCity(city || DEFAULT_CITY)}|${day}`;
   try {
-    w = await httpJson("https://api.open-meteo.com/v1/forecast", {
-      latitude: lat, longitude: lon, timezone: "Europe/Kyiv", wind_speed_unit: "ms", start_date: day, end_date: day,
-      daily: "weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum,precipitation_probability_max," +
-        "wind_speed_10m_max,wind_gusts_10m_max,sunrise,sunset",
-      hourly: "temperature_2m,precipitation_probability,weather_code",
-    });
+    const c = JSON.parse((await store.hget("wx", field)) || "null");
+    if (c && Date.now() - c.at < maxAgeMin * 60000) return { w: c.w, name };
+  } catch { /* битая запись — перекачаем */ }
+  const w = await httpJson("https://api.open-meteo.com/v1/forecast", {
+    latitude: lat, longitude: lon, timezone: "Europe/Kyiv", wind_speed_unit: "ms", start_date: day, end_date: day,
+    daily: "weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum,precipitation_probability_max," +
+      "wind_speed_10m_max,wind_gusts_10m_max,sunrise,sunset",
+    hourly: "temperature_2m,precipitation_probability,weather_code",
+  });
+  await store.hset("wx", { [field]: JSON.stringify({ at: Date.now(), w }) });
+  return { w, name };
+}
+
+/** Для проверки по расписанию: обновить прогноз в базе, если ему больше часа. Старые дни удаляет. */
+export async function warmWeather(store: Store, city: string, day: string) {
+  try {
+    await forecast(store, city, day, WX_REFRESH_MIN);
+    const old = Object.keys(await store.hgetall("wx")).filter((f) => (f.split("|")[1] || "") < day);
+    if (old.length) await store.hdel("wx", ...old);
+  } catch (e) {
+    console.log("погода (фон):", String(e));
+  }
+}
+
+export async function weatherText(store: Store, city: string, day: string, fromHour = 0): Promise<string> {
+  let w: any, name: string;
+  try {
+    ({ w, name } = await forecast(store, city, day, WX_MAX_AGE_MIN));
   } catch (e) {
     console.log("погода:", String(e));
     return "🌡 Погоду получить не удалось.";

@@ -12,7 +12,7 @@ import {
 import { getStore, type Store } from "./store";
 import { makeSender, tgSoft, type Sender } from "./telegram";
 import { addDays, diffDays, hhmm, localToMs, now, parts, today } from "./time";
-import { weatherText } from "./weather";
+import { warmWeather, weatherText } from "./weather";
 
 // ================================================================ состояние
 
@@ -54,10 +54,7 @@ class Ctx {
       await this.store.hdel("users", uid);
     }, this.log);
   }
-  get fact(): any {
-    if (this.dtek.fact) return this.dtek.fact;
-    try { return this.st.meta.fact ? JSON.parse(this.st.meta.fact) : null; } catch { return null; }
-  }
+  get fact(): any { return this.dtek.fact; }
   saveUser = (uid: string) => this.store.hset("users", { [uid]: JSON.stringify(this.st.users[uid]) });
   saveAddr = (aid: string) => this.store.hset("addrs", { [aid]: JSON.stringify(this.st.addrs[aid]) });
   saveGroup = (g: string) => this.store.hset("gsched", { [g]: JSON.stringify(this.st.gsched[g]) });
@@ -270,10 +267,29 @@ async function morningText(ctx: Ctx, uid: string, t: number): Promise<string> {
 
 // ================================================================ сообщения пользователей
 
-async function ensureGroup(ctx: Ctx, g: string) {
-  if (ctx.st.gsched[g] || !ctx.fact) return;
+/** График очереди есть в базе? Если очередь новая (на неё ещё никто не подписан) — один раз берём с сайта ДТЭК. */
+async function ensureGroup(ctx: Ctx, g: string): Promise<boolean> {
+  if (ctx.st.gsched[g]) return true;
+  if (!ctx.fact && !(await ctx.dtek.ready())) return false;
   ctx.st.gsched[g] = groupDays(ctx.fact, g, today());
   await ctx.store.hsetnx("gsched", g, JSON.stringify(ctx.st.gsched[g]));
+  return true;
+}
+
+/** Подписка добавлена: шлём ответ сразу; если очередь новая — следом график, как только он придёт с сайта ДТЭК. */
+async function sendSubscribed(ctx: Ctx, uid: string, g: string, head: string, td: string) {
+  const body = () => {
+    const cur = currentOff(ctx.st, g, now());
+    const off = cur ? `🔴 Сейчас по графику света нет до <b>${fmtEnd(cur.e, td)}</b>\n\n` : "";
+    return `${off}${scheduleBlock(ctx.st, g, td)}\n\n${LEGEND}${doneTail}`;
+  };
+  if (ctx.st.gsched[g]) return void (await ctx.send(uid, head + body(), { markup: MAIN_KB }));
+  await ctx.send(uid, `${head}⏳ На очередь ${showGroup(g)} ещё никто не подписан — беру её график с сайта ДТЭК…`, { markup: MAIN_KB });
+  if (await ensureGroup(ctx, g)) {
+    await ctx.send(uid, `📅 <b>График очереди ${showGroup(g)}</b>\n\n${body()}`);
+  } else {
+    await ctx.send(uid, "⏳ Сайт ДТЭК сейчас не отвечает. Подписку сохранил — график пришлю после ближайшей проверки (она раз в 15 минут).");
+  }
 }
 
 const doneTail = "\n\n✨ Готово — дальше я пишу сам. Кнопки внизу: график, статус, погода, настройки.";
@@ -295,10 +311,7 @@ async function addSubscription(ctx: Ctx, uid: string, text: string, fromPending 
     if (u.subs.some((s) => s.group === p.group)) return void (await ctx.send(uid, `Очередь ${showGroup(p.group)} уже есть в «${BTN.my}».`));
     u.subs.push({ group: p.group, since: t });
     await ctx.saveUser(uid);
-    if (!ctx.fact) await ctx.dtek.ready();
-    await ensureGroup(ctx, p.group);
-    return void (await ctx.send(uid, `✅ <b>Подписал на очередь ${showGroup(p.group)}</b>\n\n${scheduleBlock(st, p.group, td)}${doneTail}`,
-      { markup: MAIN_KB }));
+    return void (await sendSubscribed(ctx, uid, p.group, `✅ <b>Подписал на очередь ${showGroup(p.group)}</b>\n\n`, td));
   }
   if (!fromPending) await ctx.send(uid, "🔎 Ищу адрес в базе ДТЭК…");
   let res: Resolved, info;
@@ -329,12 +342,9 @@ async function addSubscription(ctx: Ctx, uid: string, text: string, fromPending 
     return void (await ctx.send(uid, `✅ Добавил <b>${label}</b>.\nДТЭК не относит этот дом ни к одной очереди — по графику его ` +
       "не отключают. Если появится внеплановое отключение, сообщу.", { markup: MAIN_KB }));
   }
-  await ensureGroup(ctx, g);
   let msg = `✅ <b>Готово!</b>\n🏠 ${label} → очередь <b>${showGroup(g)}</b>\n\n`;
-  const cur = currentOff(st, g, t);
-  if (cur) msg += `🔴 Сейчас по графику света нет до <b>${fmtEnd(cur.e, td)}</b>\n\n`;
   if (sig && isUnscheduled(info.subType)) msg += `⚡ ${esc(sig.replace(/\|/g, " "))}\n\n`;
-  await ctx.send(uid, `${msg}${scheduleBlock(st, g, td)}\n\n${LEGEND}${doneTail}`, { markup: MAIN_KB });
+  await sendSubscribed(ctx, uid, g, msg, td);
 }
 
 /** Текст кнопки/команды → действие. */
@@ -503,7 +513,14 @@ async function refreshSchedules(ctx: Ctx) {
   const groups = usedGroups(st);
   for (const g of [...groups].sort()) {
     const fresh = groupDays(fact, g, td);
-    if (!st.gsched[g]) { st.gsched[g] = fresh; await ctx.saveGroup(g); continue; }
+    if (!st.gsched[g]) {
+      st.gsched[g] = fresh;
+      await ctx.saveGroup(g);
+      for (const [uid, info] of Object.entries(subscribers(st, g))) {
+        await ctx.send(uid, `📅 <b>График очереди ${showGroup(g)}</b>\n${groupLine(g, info.labels)}\n\n${scheduleBlock(st, g, td)}\n\n${LEGEND}`);
+      }
+      continue;
+    }
     const sched = st.gsched[g];
     let dirty = false;
     for (const d of Object.keys(fresh).sort()) {
@@ -613,10 +630,10 @@ export async function tick(opts: { force?: boolean; morningNow?: boolean; store?
       if (await ctx.dtek.ready()) {
         const fail = Number(st.meta.fail || 0);
         if (fail >= FAIL_ALERT_AFTER) await ctx.owner("✅ Снова получаю график ДТЭК.");
-        const meta = { fail: "0", fact_at: String(t), fact: JSON.stringify(ctx.dtek.fact),
-          last_update: String(ctx.dtek.fact.update || ""), last_source: ctx.dtek.name };
+        const meta = { fail: "0", fact_at: String(t), last_update: String(ctx.dtek.fact.update || ""), last_source: ctx.dtek.name };
         Object.assign(st.meta, meta);
         await store.hset("meta", meta);
+        if ("fact" in st.meta) { await store.hdel("meta", "fact"); delete st.meta.fact; } // старый формат: весь график целиком
         await refreshAddresses(ctx);
         await refreshSchedules(ctx);
         if ((await ctx.dtek.streetsAge()) > 86400e3) {
@@ -640,6 +657,8 @@ export async function tick(opts: { force?: boolean; morningNow?: boolean; store?
       for (const [uid, u] of Object.entries(st.users)) if (u.subs?.length) await ctx.send(uid, await morningText(ctx, uid, t));
     }
     await sendDue(ctx, t);
+    const cities = [...new Set(Object.keys(st.users).filter((uid) => st.users[uid].subs?.length).map((uid) => userCity(st, uid)))];
+    for (const c of cities) await warmWeather(store, c, today(t));
     report.groups = [...usedGroups(st)].map(showGroup);
     report.sent = ctx.log.length;
   } finally {
@@ -652,7 +671,10 @@ export async function tick(opts: { force?: boolean; morningNow?: boolean; store?
 /** Обновление из Telegram (вебхук). Если давно не было проверки — заодно проверяет график. */
 export async function handleWebhook(update: any, store: Store = getStore()) {
   const t0 = Date.now();
+  const chat = update?.message?.chat;
+  const typing = chat?.type === "private" ? tgSoft("sendChatAction", { chat_id: chat.id, action: "typing" }).catch(() => {}) : null;
   const st = await loadState(store);
+  const dbMs = Date.now() - t0;
   const ctx = new Ctx(store, st);
   try {
     if (update?.callback_query) await handleCallback(ctx, update.callback_query);
@@ -660,7 +682,8 @@ export async function handleWebhook(update: any, store: Store = getStore()) {
   } finally {
     await ctx.dtek.close();
   }
-  console.log(`ответ за ${Date.now() - t0} мс`);
+  await typing;
+  console.log(`ответ за ${Date.now() - t0} мс (база ${dbMs} мс)`);
   const last = Number(st.meta.last_tick || 0);
   if (now() - last > 20 * 60000) await tick({ store }); // запасной вариант, если расписание Vercel не сработало
   return ctx.log.length;
