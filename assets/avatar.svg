@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="640" viewBox="0 0 640 640">
+  <defs>
+    <radialGradient id="bg" cx="50%" cy="45%" r="65%">
+      <stop offset="0" stop-color="#1c2c50"/>
+      <stop offset="0.6" stop-color="#0f1a30"/>
+      <stop offset="1" stop-color="#0a0f1c"/>
+    </radialGradient>
+    <radialGradient id="glass" cx="42%" cy="35%" r="70%">
+      <stop offset="0" stop-color="#fff3c4"/>
+      <stop offset="0.45" stop-color="#fcd34d"/>
+      <stop offset="1" stop-color="#f59e0b"/>
+    </radialGradient>
+    <radialGradient id="glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0" stop-color="#fcd34d" stop-opacity="0.55"/>
+      <stop offset="1" stop-color="#fcd34d" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="640" height="640" fill="url(#bg)"/>
+  <!-- кольцо-сутки: зелёное — свет, красное — отключения -->
+  <g transform="rotate(-90 320 320)" fill="none" stroke-width="40" stroke-linecap="round">
+    <circle cx="320" cy="320" r="238" stroke="#1f2a40" stroke-linecap="butt"/>
+    <circle cx="320" cy="320" r="238" stroke="#34d399" stroke-dasharray="560 935" stroke-dashoffset="-30"/>
+    <circle cx="320" cy="320" r="238" stroke="#fb4f6d" stroke-dasharray="190 1305" stroke-dashoffset="-640"/>
+    <circle cx="320" cy="320" r="238" stroke="#34d399" stroke-dasharray="330 1165" stroke-dashoffset="-880"/>
+    <circle cx="320" cy="320" r="238" stroke="#fb4f6d" stroke-dasharray="150 1345" stroke-dashoffset="-1260"/>
+  </g>
+  <circle cx="320" cy="292" r="170" fill="url(#glow)"/>
+  <!-- лампочка -->
+  <path d="M320 168 C 383 168 432 216 432 278 C 432 318 412 344 392 366 C 380 380 374 392 372 410 L 268 410 C 266 392 260 380 248 366 C 228 344 208 318 208 278 C 208 216 257 168 320 168 Z" fill="url(#glass)"/>
+  <rect x="268" y="420" width="104" height="22" rx="11" fill="#cbd5e1"/>
+  <rect x="274" y="448" width="92" height="22" rx="11" fill="#94a3b8"/>
+  <path d="M296 476 h48 a24 22 0 0 1 -48 0 Z" fill="#64748b"/>
+  <!-- молния -->
+  <path d="M334 206 L 270 300 L 312 300 L 298 372 L 368 266 L 324 266 Z" fill="#0b1220"/>
+</svg>

@@ -4,7 +4,7 @@ process.env.TELEGRAM_BOT_TOKEN = "fake";
 process.env.CRON_SECRET = "s3cret";
 import assert from "node:assert/strict";
 
-const SENT: { uid: string; text: string; silent: boolean; markup?: any }[] = [];
+const SENT: { uid: string; text: string; silent: boolean; markup?: any; photos?: number; png?: Blob }[] = [];
 const EDITS: { text: string; markup?: any }[] = [];
 const ANSWERS: string[] = [];
 const W: any = { fail: false, fact: null, calls: [] as string[], pages: 0, wx: false, wxCalls: 0 };
@@ -23,9 +23,18 @@ const json = (o: any, status = 200) => new Response(JSON.stringify(o), { status,
 globalThis.fetch = (async (input: any, init: any = {}) => {
   const url = String(input);
   if (url.startsWith("https://api.telegram.org/")) {
-    const p = JSON.parse(init.body || "{}");
+    const form = init.body instanceof FormData ? init.body : null;
+    const p: any = form ? Object.fromEntries([...form.entries()].filter(([, v]) => typeof v === "string")) : JSON.parse(init.body || "{}");
+    if (form) for (const k of ["reply_markup", "media"]) if (p[k]) p[k] = JSON.parse(p[k]);
+    const files = form ? [...form.entries()].filter(([, v]) => typeof v !== "string") : [];
     if (url.endsWith("/sendMessage")) SENT.push({ uid: String(p.chat_id), text: p.text, silent: !!p.disable_notification, markup: p.reply_markup });
+    if (url.endsWith("/sendPhoto") || url.endsWith("/sendMediaGroup")) {
+      assert.ok(files.length >= 1, "картинка должна прийти файлом");
+      SENT.push({ uid: String(p.chat_id), text: p.caption || "", silent: p.disable_notification === "true", markup: p.reply_markup,
+        photos: files.length, png: files[0][1] as Blob });
+    }
     if (url.endsWith("/editMessageText")) EDITS.push({ text: p.text, markup: p.reply_markup });
+    if (url.endsWith("/editMessageCaption")) EDITS.push({ text: "[подпись] " + p.caption, markup: p.reply_markup });
     if (url.endsWith("/answerCallbackQuery")) ANSWERS.push(p.text || "");
     return json({ ok: true, result: true });
   }
@@ -202,10 +211,10 @@ const main = async () => {
 
 
   // 15. Кнопки: главная клавиатура после подписки, шкала, переключение дня, удаление, настройки
-  const cb = async (uid: number, data: string) => {
+  const cb = async (uid: number, data: string, photo = false) => {
     SENT.length = 0; EDITS.length = 0; ANSWERS.length = 0;
     await bot.handleWebhook({ update_id: ++uidN, callback_query: { id: "cq" + uidN, from: { id: uid }, data,
-      message: { message_id: 77, chat: { id: uid, type: "private" } } } }, store);
+      message: { message_id: 77, chat: { id: uid, type: "private" }, ...(photo ? { photo: [{ file_id: "x" }] } : {}) } } }, store);
     return { sent: [...SENT], edits: [...EDITS], answers: [...ANSWERS] };
   };
   at(D2, 9, 0);
@@ -278,6 +287,24 @@ const main = async () => {
   assert.equal(W.wxCalls, fetched, "ответ «Погода» — из базы");
   at(D2, 9, 55); await tick();
   assert.equal(W.wxCalls, fetched, "прогноз моложе часа не перекачиваем");
+  // 20. Картинки: «Сегодня» — фото + тот же текст подписью, кнопки дней меняют подпись
+  m = await say(111, "💡 Сегодня");
+  assert.equal(m.length, 1, JSON.stringify(m.map((x) => x.text)));
+  assert.ok(m[0].photos === 1 && m[0].text.includes("📅 <b>Сегодня") && JSON.stringify(m[0].markup).includes("day:1"), JSON.stringify(m[0]));
+  const png = Buffer.from(await m[0].png!.arrayBuffer());
+  assert.equal(png.subarray(1, 4).toString(), "PNG");
+  const { writeFile } = await import("fs/promises");
+  await writeFile("/tmp/test-card.png", png);
+  r = await cb(111, "day:1", true);
+  assert.ok(r.edits[0]?.text.startsWith("[подпись]") && r.edits[0].text.includes("Завтра"), JSON.stringify(r.edits));
+  // две очереди → две картинки альбомом, следом текст с кнопками
+  m = await say(111, "2.2");
+  m = await say(111, "📅 Завтра");
+  assert.ok(m[0].photos === 2 && m[1].text.includes("Завтра") && JSON.stringify(m[1].markup).includes("day:0"), JSON.stringify(m.map((x) => [x.photos, x.text.slice(0, 40)])));
+  // утро — тоже с картинками
+  m = await say(111, "/morning");
+  assert.ok(m.some((x) => x.photos) && m.some((x) => x.text.includes("Доброе утро")), JSON.stringify(m.map((x) => [x.photos, x.text.slice(0, 40)])));
+  // напоминания — по-прежнему текстом (без картинок)
   console.log("\nNEXT-ВЕРСИЯ: ВСЁ ОК");
 };
 main().catch((e) => { console.error(e); process.exit(1); });

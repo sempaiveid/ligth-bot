@@ -10,8 +10,9 @@ import {
   timeline,
 } from "./schedule";
 import { getStore, type Store } from "./store";
-import { makeSender, tgSoft, type Sender } from "./telegram";
+import { CAPTION_MAX, makeSender, tgSoft, visibleLen, type Sender } from "./telegram";
 import { addDays, diffDays, hhmm, localToMs, now, parts, today } from "./time";
+import { renderCard, type CardData } from "./card";
 import { warmWeather, weatherText } from "./weather";
 
 // ================================================================ состояние
@@ -265,6 +266,41 @@ async function morningText(ctx: Ctx, uid: string, t: number): Promise<string> {
   return out.join("\n\n");
 }
 
+// ================================================================ картинки
+
+const short = (s: string, n: number) => (s.length > n ? s.slice(0, n - 1) + "…" : s);
+
+/** Данные для картинки очереди: сегодня и завтра, «сейчас», статус. Всё из базы. */
+function cardData(st: State, g: string, info: GInfo, t: number): CardData {
+  const td = today(t), p = parts(t);
+  const tl = timeline(st.gsched[g] || {});
+  const cur = tl.find((x) => x.k === "0" && x.s <= t && t < x.e);
+  const next = tl.find((x) => x.k === "0" && x.s > t);
+  const nextDay = next ? diffDays(parts(next.s).date, td) : 99;
+  const status = cur ? { on: false, text: `Нет света · до ${fmtEnd(cur.e, td)}` }
+    : { on: true, text: nextDay === 0 ? `Свет есть · до ${hhmm(next!.s)}` : nextDay === 1 ? `Свет есть · до завтра ${hhmm(next!.s)}` : "Свет есть" };
+  return {
+    title: `Очередь ${showGroup(g)}`,
+    subtitle: info.labels.length ? short(info.labels.join("; "), 42) : undefined,
+    status,
+    days: [td, addDays(td, 1)].map((d) => {
+      const [label, sub] = dayTitle(d, td).split(", ");
+      return { label, sub, slots: st.gsched[g]?.[d] ?? null, nowMin: d === td ? p.h * 60 + p.mi : undefined };
+    }),
+    foot: st.meta.fact_at ? `проверено ${hhmm(+st.meta.fact_at)}` : undefined,
+  };
+}
+
+/** Картинки по всем очередям пользователя. Не получилось нарисовать — просто без картинок. */
+async function cardsFor(st: State, uid: string, t: number): Promise<Buffer[]> {
+  try {
+    return await Promise.all(Object.entries(userGroups(st, uid)).map(([g, info]) => renderCard(cardData(st, g, info, t))));
+  } catch (e: any) {
+    console.log("картинка:", String(e?.message || e).slice(0, 300));
+    return [];
+  }
+}
+
 // ================================================================ сообщения пользователей
 
 /** График очереди есть в базе? Если очередь новая (на неё ещё никто не подписан) — один раз берём с сайта ДТЭК. */
@@ -402,11 +438,12 @@ async function handleMessage(ctx: Ctx, msg: any) {
       delete st.users[uid];
       await ctx.store.hdel("users", uid);
       return void (await ctx.send(uid, "👋 Отписал от всех уведомлений. Чтобы вернуться — нажми /start.", { markup: { remove_keyboard: true } }));
-    case cmd === "/today": return void (await ctx.send(uid, dayText(st, uid, td, td), { markup: dayKb(0) }));
-    case cmd === "/tomorrow": return void (await ctx.send(uid, dayText(st, uid, addDays(td, 1), td), { markup: dayKb(1) }));
+    case cmd === "/today": return void (await ctx.send(uid, dayText(st, uid, td, td), { markup: dayKb(0), photos: await cardsFor(st, uid, t) }));
+    case cmd === "/tomorrow":
+      return void (await ctx.send(uid, dayText(st, uid, addDays(td, 1), td), { markup: dayKb(1), photos: await cardsFor(st, uid, t) }));
     case cmd === "/status": return void (await ctx.send(uid, statusText(st, uid, t)));
     case cmd === "/weather": return void (await ctx.send(uid, await weatherText(ctx.store, userCity(st, uid), td, parts(t).h)));
-    case cmd === "/morning": return void (await ctx.send(uid, await morningText(ctx, uid, t)));
+    case cmd === "/morning": return void (await ctx.send(uid, await morningText(ctx, uid, t), { photos: await cardsFor(st, uid, t) }));
     case cmd.startsWith("/"): return void (await ctx.send(uid, HELP, { markup: u.subs.length ? MAIN_KB : startKb() }));
     default: return addSubscription(ctx, uid, text);
   }
@@ -430,7 +467,14 @@ async function handleCallback(ctx: Ctx, cq: any) {
   const t = now(), td = today(t);
   if (data.startsWith("day:")) {
     const sel = data === "day:1" ? 1 : 0;
-    await edit(dayText(st, uid, sel ? addDays(td, 1) : td, td), dayKb(sel));
+    const body = dayText(st, uid, sel ? addDays(td, 1) : td, td);
+    if (cq.message?.photo && visibleLen(body) <= CAPTION_MAX) {
+      await tgSoft("editMessageCaption", { chat_id: chatId, message_id: mid, caption: body, parse_mode: "HTML", reply_markup: dayKb(sel) });
+    } else if (cq.message?.photo) {
+      await ctx.send(uid, body, { markup: dayKb(sel) });
+    } else {
+      await edit(body, dayKb(sel));
+    }
   } else if (data === "pick") {
     await ctx.send(uid, "🔢 <b>Выбери свою очередь</b>\n<i>Её можно узнать на сайте ДТЭК или просто прислать мне адрес.</i>", { markup: queueKb() });
   } else if (data.startsWith("q:")) {
@@ -601,7 +645,8 @@ async function sendDue(ctx: Ctx, t: number) {
     if (!(await ctx.store.hsetnx("sent", e.key, String(t)))) continue; // уже отправил другой запуск
     ctx.st.sent[e.key] = String(t);
     const quiet = e.kind !== "morning" && prefs(ctx.st.users[e.uid]).quiet;
-    const ok = await ctx.send(e.uid, await e.run(), { quiet });
+    const photos = e.kind === "morning" ? await cardsFor(ctx.st, e.uid, now()) : undefined;
+    const ok = await ctx.send(e.uid, await e.run(), { quiet, photos });
     if (!ok) { await ctx.store.hdel("sent", e.key); delete ctx.st.sent[e.key]; }
   }
   const cutoff = t - 2 * 86400e3;
@@ -654,7 +699,7 @@ export async function tick(opts: { force?: boolean; morningNow?: boolean; store?
       }
     }
     if (opts.morningNow) {
-      for (const [uid, u] of Object.entries(st.users)) if (u.subs?.length) await ctx.send(uid, await morningText(ctx, uid, t));
+      for (const [uid, u] of Object.entries(st.users)) if (u.subs?.length) await ctx.send(uid, await morningText(ctx, uid, t), { photos: await cardsFor(st, uid, t) });
     }
     await sendDue(ctx, t);
     const cities = [...new Set(Object.keys(st.users).filter((uid) => st.users[uid].subs?.length).map((uid) => userCity(st, uid)))];

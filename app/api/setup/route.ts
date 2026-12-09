@@ -1,7 +1,10 @@
 import { BOT_COMMANDS, BOT_DESCRIPTION, BOT_SHORT_DESCRIPTION, checkSecret, tick, webhookSecret } from "@/lib/bot";
 import { CRON_SECRET, TELEGRAM_TOKEN } from "@/lib/config";
 import { getStore } from "@/lib/store";
-import { tg } from "@/lib/telegram";
+import { createHash } from "crypto";
+import { readFile } from "fs/promises";
+import path from "path";
+import { tg, tgForm } from "@/lib/telegram";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -29,6 +32,19 @@ export async function GET(req: Request) {
     await tg("setMyCommands", { commands: BOT_COMMANDS });
     await tg("setMyDescription", { description: BOT_DESCRIPTION });
     await tg("setMyShortDescription", { short_description: BOT_SHORT_DESCRIPTION });
+    // аватарка: ставим, только если файл изменился (иначе у бота копились бы одинаковые фото)
+    try {
+      const av = await readFile(path.join(process.cwd(), "assets", "avatar.jpg"));
+      const ver = createHash("sha1").update(av).digest("hex").slice(0, 12);
+      const store = getStore();
+      if ((await store.hget("meta", "avatar")) !== ver) {
+        await tgForm("setMyProfilePhoto", { photo: { type: "static", photo: "attach://avatar" } }, { avatar: av }, "image/jpeg");
+        await store.hset("meta", { avatar: ver });
+        lines.push("✅ Аватарка бота поставлена");
+      }
+    } catch (e: any) {
+      lines.push("⚠️ Аватарка: " + (e?.message || e));
+    }
     const me = await tg("getMe");
     lines.push(`✅ Telegram: @${me.username} получает сообщения через https://${host}/api/telegram`);
   } catch (e: any) {
