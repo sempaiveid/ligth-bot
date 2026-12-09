@@ -892,15 +892,20 @@ def handle_commands(updates, addresses, state, chat_id, out: Outbox, skip_start:
 
 # --------------------------------------------------------------------------
 
+def config_error(text: str) -> int:
+    # Ошибка настройки: при ручном запуске — красный крестик в Actions,
+    # по расписанию — тихо (иначе GitHub шлёт письмо каждые 10 минут).
+    log(text)
+    return 2 if env("GITHUB_EVENT_NAME") in ("", "workflow_dispatch") else 0
+
+
 def run_once() -> int:
     token = env("TELEGRAM_BOT_TOKEN")
     if not token and not DRY_RUN:
-        log("Нет TELEGRAM_BOT_TOKEN")
-        return 2
+        return config_error("Нет секрета TELEGRAM_BOT_TOKEN (Settings → Secrets and variables → Actions)")
     addresses = parse_addresses(env("ADDRESSES"))
     if not addresses:
-        log("Нет адресов: задай ADDRESSES, например «Дом; Лиманка; Перлинна; 1а»")
-        return 2
+        return config_error("Нет секрета ADDRESSES, например «Дом; Лиманка; Перлинна; 1а»")
     state = load_state()
     tg = Telegram(token) if token else None
     updates = get_updates(tg, state)
