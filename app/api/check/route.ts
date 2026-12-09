@@ -1,5 +1,6 @@
 import { checkSecret } from "@/lib/bot";
 import { Dtek } from "@/lib/dtek";
+import { renderCard } from "@/lib/card";
 import { factDays } from "@/lib/schedule";
 import { dbRegion, NeonHttpStore, PgStore, getStore, type Store } from "@/lib/store";
 
@@ -34,7 +35,7 @@ export async function GET(req: Request) {
     }
     out.active = getStore().kind;
   }
-  if (q.has("dtek") || !q.has("db")) {
+  if (q.has("dtek") || (!q.has("db") && !q.has("card"))) {
     const t0 = Date.now();
     const d = new Dtek(q.has("cache") ? getStore() : undefined);
     try {
@@ -51,6 +52,19 @@ export async function GET(req: Request) {
       }
     } finally {
       await d.close();
+    }
+  }
+  if (q.has("card")) {
+    // отрисовка картинки на сервере (шрифты, wasm): два раза — холодный и тёплый
+    const demo = { title: "Очередь 5.1", status: { on: true, text: "Свет есть" },
+      days: [{ label: "Сегодня", sub: "ср 09.12", slots: "1".repeat(20) + "0".repeat(8) + "1".repeat(20), nowMin: 600 }] };
+    const ms: number[] = [];
+    let bytes = 0;
+    try {
+      for (let i = 0; i < 2; i++) { const t = Date.now(); bytes = (await renderCard(demo)).length; ms.push(Date.now() - t); }
+      out.card = { ok: true, ms, bytes };
+    } catch (e: any) {
+      out.card = { ok: false, error: String(e?.message || e) };
     }
   }
   return Response.json(out);
