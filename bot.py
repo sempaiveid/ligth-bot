@@ -511,6 +511,10 @@ def day_title(d: dt.date, today: dt.date) -> str:
     return f"{rel}, {base}" if rel else base
 
 
+def rel_day(d: dt.date, today: dt.date) -> str:
+    return {0: "сегодня", 1: "завтра"}.get((d - today).days) or f"{WD[d.weekday()]} {d:%d.%m}"
+
+
 def fmt_day(slots, d: dt.date, today: dt.date) -> str:
     lines = [f"<b>{day_title(d, today)}</b>"]
     if slots is None:
@@ -617,7 +621,7 @@ def fmt_temp(x) -> str:
     return f"+{v}°" if v > 0 else (f"−{-v}°" if v < 0 else "0°")
 
 
-def weather_text(addresses, state, day: dt.date) -> str:
+def weather_text(addresses, state, day: dt.date, from_hour: int = 0) -> str:
     lat, lon, place = weather_place(addresses, state)
     try:
         w = http_json("https://api.open-meteo.com/v1/forecast", {
@@ -648,7 +652,7 @@ def weather_text(addresses, state, day: dt.date) -> str:
         lines.append(line + (" · " + ", ".join(parts) if parts else ""))
     prob, rain = d.get("precipitation_probability_max"), d.get("precipitation_sum")
     if (prob or 0) >= 30 or (rain or 0) >= 0.5:
-        wet = [h for h in range(24) if (by_hour.get(h, {}).get("precipitation_probability") or 0) >= 50]
+        wet = [h for h in range(from_hour, 24) if (by_hour.get(h, {}).get("precipitation_probability") or 0) >= 50]
         spans, i = [], 0
         while i < len(wet):
             j = i
@@ -688,7 +692,7 @@ def morning_text(addresses, state, t: dt.datetime) -> str:
         if st.get("home") and is_unscheduled(st["home"].split("|")[0]):
             body += f"\n⚡ {html.escape(st['home'].replace('|', ' '))}"
         out.append(f"{head}\n{body}")
-    out.append(weather_text(addresses, state, today))
+    out.append(weather_text(addresses, state, today, from_hour=t.hour))
     return "\n\n".join(out)
 
 
@@ -774,22 +778,33 @@ class Telegram:
 
 
 class Outbox:
-    def __init__(self, tg, chat_id):
-        self.tg, self.chat_id = tg, chat_id
-        self.sent = []
+    """Рассылка всем подписчикам (state["chats"]) или ответ в один чат."""
 
-    def send(self, text: str) -> bool:
-        self.sent.append(text)
+    def __init__(self, tg, state):
+        self.tg, self.state = tg, state
+        self.sent = []  # (chat_id, text)
+
+    def send_to(self, chat_id, text: str, quiet_at_night: bool = False) -> bool:
+        self.sent.append((chat_id, text))
         if DRY_RUN or not self.tg:
-            print("\n----- сообщение -----\n" + text, flush=True)
+            print(f"\n----- сообщение → {chat_id} -----\n" + text, flush=True)
             return True
+        silent = quiet_at_night and (now().hour >= 23 or now().hour < 7)  # ночью без звука
         try:
-            self.tg.call("sendMessage", chat_id=self.chat_id, text=text[:4000],
-                         parse_mode="HTML", disable_web_page_preview=True)
+            self.tg.call("sendMessage", chat_id=chat_id, text=text[:4000], parse_mode="HTML",
+                         disable_web_page_preview=True, disable_notification=silent)
             return True
         except Exception as e:
             log(f"не отправилось: {e}")
+            if "blocked" in str(e).lower() or "deactivated" in str(e).lower():
+                remove_chat(self.state, chat_id)  # человек заблокировал бота
             return False
+
+    def send(self, text: str, quiet_at_night: bool = False) -> bool:
+        ok = False
+        for cid in list(self.state.get("chats", [])):
+            ok = self.send_to(cid, text, quiet_at_night) or ok
+        return ok
 
 
 def get_updates(tg, state) -> list:
@@ -806,19 +821,42 @@ def get_updates(tg, state) -> list:
     return ups
 
 
-def resolve_chat(state, updates):
-    cid = env("TELEGRAM_CHAT_ID")
-    if cid:
-        return int(cid)
-    if state.get("chat_id"):
-        return state["chat_id"]
+def remove_chat(state, chat_id) -> None:
+    state["chats"] = [c for c in state.get("chats", []) if c != chat_id]
+    state.setdefault("names", {}).pop(str(chat_id), None)
+
+
+def person_name(chat: dict) -> str:
+    name = " ".join(x for x in (chat.get("first_name"), chat.get("last_name")) if x) or "без имени"
+    return name + (f" (@{chat['username']})" if chat.get("username") else "")
+
+
+def resolve_chats(state, updates):
+    """Подписчики = все, кто нажал Start у бота. Возвращает новых: [(chat_id, имя)]."""
+    chats = state.setdefault("chats", [])
+    names = state.setdefault("names", {})
+    if state.get("chat_id") and state["chat_id"] not in chats:  # старый формат: один чат
+        chats.insert(0, state.pop("chat_id"))
+    for cid in re.split(r"[,\s]+", env("TELEGRAM_CHAT_ID")):
+        if cid.lstrip("-").isdigit() and int(cid) not in chats:
+            chats.append(int(cid))
+    new = []
     for u in updates:
-        chat = (u.get("message") or {}).get("chat") or {}
-        if chat.get("type") == "private":
-            state["chat_id"] = chat["id"]
-            log("чат найден")
-            return chat["id"]
-    return None
+        msg = u.get("message") or {}
+        chat = msg.get("chat") or {}
+        text = (msg.get("text") or "").strip().lower()
+        cid = chat.get("id")
+        if chat.get("type") != "private" or not cid:
+            continue
+        if text.startswith("/stop") and cid in chats:
+            remove_chat(state, cid)
+            new.append((cid, None))  # None = отписался
+        elif cid not in chats and (text.startswith("/start") or not chats):
+            chats.append(cid)
+            names[str(cid)] = person_name(chat)
+            new.append((cid, names[str(cid)]))
+            log("новый подписчик")
+    return new
 
 
 # --------------------------------------------------------------------------
@@ -897,11 +935,12 @@ def process(fact: dict, homes: dict, addresses: list, state: dict, today: dt.dat
                 head = f"🔀 <b>Очередь изменилась: {show_group(old_group)} → {show_group(group)}</b>"
             else:
                 head = ("✅ <b>Свет-бот запущен</b>\n"
-                        f"Предупрежу за {fmt_dur(LEAD_MIN)} до отключения и напишу, когда ДТЭК изменит график."
+                        f"Предупрежу за {fmt_dur(LEAD_MIN)} до отключения, напишу, когда ДТЭК изменит график"
+                        + (" и когда по графику включат свет." if NOTIFY_ON else ".")
                         + (f" Каждое утро в {MORNING_TIME} — сводка: свет и погода на день."
                            if MORNING_TIME.lower() not in ("off", "no", "нет", "0", "false") else ""))
             msgs.append(f"{head}\n{addr_line(a, st)}{where}\n\n{full_schedule(aid, state, today)}{upd_line}"
-                        + ("" if st.get("init") else "\n\nКоманды: /today /tomorrow /status"))
+                        + ("" if st.get("init") else "\n\n" + HELP))
             st["init"] = True
         else:
             for d, old, slots in changes:
@@ -956,8 +995,54 @@ def reminder_text(a, st, s, e, t) -> str:
             f"💡 По графику свет вернётся в {fmt_end(e, s.date())}")
 
 
+NOTIFY_ON = env("NOTIFY_POWER_ON", "1").lower() not in ("0", "off", "no", "false", "нет")
+ON_GRACE = dt.timedelta(minutes=60)  # если GitHub запустил бота с опозданием — всё равно сообщить
+
+
+def pending_power_on(addresses, state, t: dt.datetime) -> list:
+    """Концы отключений по графику → сообщение «свет включили»."""
+    if not NOTIFY_ON:
+        return []
+    out = []
+    for a in addresses:
+        sched = state["sched"].get(a["id"], {})
+        if not sched:
+            continue
+        last = dt.date.fromisoformat(max(sched)) + dt.timedelta(days=1)
+        horizon = dt.datetime(last.year, last.month, last.day, tzinfo=TZ)  # дальше графика ещё нет
+        tl = timeline(sched)
+        for idx, (s, e, k) in enumerate(tl):
+            key = f"{a['id']}|on|{e.isoformat()}"
+            if k != "0" or key in state["reminded"] or e < t - ON_GRACE or e >= horizon:
+                continue
+            nxt = tl[idx + 1] if idx + 1 < len(tl) else None
+            out.append((e, s, nxt, a, key, tl))
+    return sorted(out, key=lambda x: x[0])
+
+
+def power_on_text(a, st, s, e, nxt, tl, t) -> str:
+    lines = [f"💡 <b>Свет включили</b> — по графику в {e:%H:%M}", addr_line(a, st),
+             f"Без света было {fmt_dur((e - s).total_seconds() / 60)} ({s:%H:%M}–{fmt_end(e, s.date())})"]
+    if nxt and nxt[2] == "?" and nxt[0] == e:
+        lines.append(f"🟡 Но до {fmt_end(nxt[1], e.date())} возможно отключение")
+    later = next((x for x in tl if x[2] == "0" and x[0] >= e), None)
+    if later:
+        lines.append(f"Следующее отключение: {rel_day(later[0].date(), t.date())} "
+                     f"{later[0]:%H:%M}–{fmt_end(later[1], later[0].date())}")
+    else:
+        lines.append("Дальше отключений в графике нет")
+    if st.get("home") and is_unscheduled(st["home"].split("|")[0]):
+        lines.append(f"⚠️ Но ДТЭК показывает по адресу: {html.escape(st['home'].split('|')[0])}")
+    return "\n".join(lines)
+
+
 def send_reminders(addresses, state, out: Outbox) -> None:
     deadline = time.time() + SLEEP_WINDOW
+    if not state.get("on_init"):  # не сообщать задним числом об уже прошедших отключениях
+        for e, *_, key, _tl in pending_power_on(addresses, state, now()):
+            if e <= now():
+                state["reminded"][key] = now().isoformat()
+        state["on_init"] = True
     while True:
         t = now()
         md = morning_due(state, t)
@@ -965,12 +1050,17 @@ def send_reminders(addresses, state, out: Outbox) -> None:
             if out.send(morning_text(addresses, state, t)):
                 state["morning_sent"] = t.date().isoformat()
             md = None
+        ons = pending_power_on(addresses, state, t)
+        for e, s, nxt, a, key, tl in [x for x in ons if x[0] <= t]:
+            if out.send(power_on_text(a, state["addr"].get(a["id"], {}), s, e, nxt, tl, t), quiet_at_night=True):
+                state["reminded"][key] = t.isoformat()
         rem = pending_reminders(addresses, state, t)
         for due, s, e, a, key in [r for r in rem if r[0] <= t]:
-            if out.send(reminder_text(a, state["addr"].get(a["id"], {}), s, e, t)):
+            if out.send(reminder_text(a, state["addr"].get(a["id"], {}), s, e, t), quiet_at_night=True):
                 state["reminded"][key] = t.isoformat()
         save_state(state)
-        events = [r[0] for r in rem if r[0] > t] + ([md] if md else [])
+        events = ([r[0] for r in rem if r[0] > t] + [x[0] for x in ons if x[0] > t]
+                  + ([md] if md else []))
         if not events or NOW_OVERRIDE:
             break
         wait = (min(events) - t).total_seconds()
@@ -979,7 +1069,7 @@ def send_reminders(addresses, state, out: Outbox) -> None:
         log(f"жду {int(wait)} с до следующего сообщения")
         time.sleep(wait + 1)
     cutoff = now() - dt.timedelta(days=2)
-    for key in [k for k in state["reminded"] if dt.datetime.fromisoformat(k.split("|", 1)[1]) < cutoff]:
+    for key in [k for k in state["reminded"] if dt.datetime.fromisoformat(k.rsplit("|", 1)[1]) < cutoff]:
         del state["reminded"][key]
 
 
@@ -1004,7 +1094,7 @@ def status_text(addresses, state, t: dt.datetime) -> str:
             lines.append("Сейчас: 🟢 по графику свет есть")
         nxt = next((x for x in tl if x[0] > t), None)
         if nxt:
-            lines.append(f"Следующее отключение: {day_title(nxt[0].date(), t.date()).lower()} "
+            lines.append(f"Следующее отключение: {rel_day(nxt[0].date(), t.date())} "
                          f"{nxt[0]:%H:%M}–{fmt_end(nxt[1], nxt[0].date())}")
         elif not cur:
             lines.append("Отключений в известном графике больше нет")
@@ -1013,11 +1103,27 @@ def status_text(addresses, state, t: dt.datetime) -> str:
     return "\n".join(lines)
 
 
-def handle_commands(updates, addresses, state, chat_id, out: Outbox, skip_start: bool) -> None:
+HELP = ("Команды: /today — свет сегодня, /tomorrow — завтра, /status — что сейчас, "
+        "/weather — погода, /morning — утренняя сводка, /stop — отписаться.")
+
+
+def welcome_text(addresses, state, today: dt.date) -> str:
+    on = " и когда по графику включат свет" if NOTIFY_ON else ""
+    lines = ["✅ <b>Ты подключен(а) к свет-боту</b>",
+             f"Предупреждаю за {fmt_dur(LEAD_MIN)} до отключения, пишу когда ДТЭК меняет график{on}."]
+    if MORNING_TIME.lower() not in ("off", "no", "нет", "0", "false"):
+        lines[-1] += f" Каждое утро в {MORNING_TIME} — свет и погода на день."
+    for a in addresses:
+        lines += ["", addr_line(a, state["addr"].get(a["id"], {})), full_schedule(a["id"], state, today)]
+    return "\n".join(lines + ["", HELP])
+
+
+def handle_commands(updates, addresses, state, out: Outbox, skip_start: set) -> None:
     t = now()
     for u in updates:
         msg = u.get("message") or {}
-        if (msg.get("chat") or {}).get("id") != chat_id:
+        cid = (msg.get("chat") or {}).get("id")
+        if cid not in state.get("chats", []):
             continue
         text = (msg.get("text") or "").strip().lower()
         cmd = text.split()[0].split("@")[0] if text else ""
@@ -1026,18 +1132,17 @@ def handle_commands(updates, addresses, state, chat_id, out: Outbox, skip_start:
         elif cmd in ("/tomorrow", "завтра", "/завтра"):
             day = t.date() + dt.timedelta(days=1)
         elif cmd in ("/status", "статус", "/help", "/start"):
-            if not (skip_start and cmd == "/start"):
-                out.send(status_text(addresses, state, t))
+            if not (cmd == "/start" and cid in skip_start):
+                out.send_to(cid, status_text(addresses, state, t))
             continue
         elif cmd in ("/weather", "погода", "/погода"):
-            out.send(weather_text(addresses, state, t.date()))
+            out.send_to(cid, weather_text(addresses, state, t.date(), from_hour=t.hour))
             continue
         elif cmd in ("/morning", "утро", "сводка"):
-            out.send(morning_text(addresses, state, t))
+            out.send_to(cid, morning_text(addresses, state, t))
             continue
         else:
-            out.send("Команды: /today — свет сегодня, /tomorrow — завтра, /status — что сейчас, "
-                     "/weather — погода, /morning — утренняя сводка.")
+            out.send_to(cid, HELP)
             continue
         parts = []
         for a in addresses:
@@ -1046,7 +1151,7 @@ def handle_commands(updates, addresses, state, chat_id, out: Outbox, skip_start:
             parts.append(f"{addr_line(a, st)}\n{fmt_day(slots, day, t.date())}"
                          if slots or day == t.date() else
                          f"{addr_line(a, st)}\n<b>{day_title(day, t.date())}</b>\nДТЭК ещё не опубликовал график")
-        out.send("\n\n".join(parts))
+        out.send_to(cid, "\n\n".join(parts))
 
 
 # --------------------------------------------------------------------------
@@ -1068,23 +1173,24 @@ def run_once() -> int:
     state = load_state()
     tg = Telegram(token) if token else None
     updates = get_updates(tg, state)
-    chat_id = resolve_chat(state, updates)
-    if not chat_id and not DRY_RUN:
+    new_subs = resolve_chats(state, updates)
+    if not state["chats"] and not DRY_RUN:
         log("Не знаю, кому писать: открой своего бота в Telegram и нажми Start, потом перезапусти.")
         save_state(state)
         return 0
-    if tg and state.get("commands_set") != 2 and not DRY_RUN:
+    if tg and state.get("commands_set") != 3 and not DRY_RUN:
         try:
             tg.call("setMyCommands", commands=[
                 {"command": "today", "description": "Свет: график на сегодня"},
                 {"command": "tomorrow", "description": "Свет: график на завтра"},
                 {"command": "status", "description": "Что сейчас со светом"},
                 {"command": "weather", "description": "Погода на сегодня"},
-                {"command": "morning", "description": "Утренняя сводка: свет + погода"}])
-            state["commands_set"] = 2
+                {"command": "morning", "description": "Утренняя сводка: свет + погода"},
+                {"command": "stop", "description": "Отписаться от уведомлений"}])
+            state["commands_set"] = 3
         except Exception as e:
             log(f"setMyCommands: {e}")
-    out = Outbox(tg, chat_id)
+    out = Outbox(tg, state)
 
     fact, homes, src, err = fetch_all(addresses, state)
     today = now().date()
@@ -1110,7 +1216,17 @@ def run_once() -> int:
         log(f"ок: {src}; очереди: "
             + ", ".join(show_group(state['addr'].get(a['id'], {}).get('group') or '?') for a in addresses))
     save_state(state)
-    handle_commands(updates, addresses, state, chat_id, out, skip_start=first_time)
+    owner = state["chats"][0] if state["chats"] else None
+    for cid, name in new_subs:
+        if name is None:
+            out.send_to(cid, "Отписал(а). Чтобы снова получать уведомления — нажми /start.")
+            continue
+        if not first_time:  # при первом запуске приветствие уже ушло всем
+            out.send_to(cid, welcome_text(addresses, state, today))
+        if owner and cid != owner:
+            out.send_to(owner, f"👤 К свет-боту подключился(ась): {html.escape(name)}")
+    handle_commands(updates, addresses, state, out,
+                    skip_start={c for c, n in new_subs} if not first_time else set(state["chats"]))
     if env("MORNING_NOW").lower() == "true":  # кнопка в Actions: прислать сводку сейчас
         out.send(morning_text(addresses, state, now()))
     send_reminders(addresses, state, out)
