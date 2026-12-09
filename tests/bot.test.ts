@@ -1,0 +1,184 @@
+// npx tsx tests/bot.test.ts — сценарии на моках (Redis в памяти, подменённые Telegram/ДТЭК/погода)
+process.env.DTEK_BASE = "https://dtek.test";
+process.env.TELEGRAM_BOT_TOKEN = "fake";
+process.env.CRON_SECRET = "s3cret";
+import assert from "node:assert/strict";
+
+const SENT: { uid: string; text: string; silent: boolean }[] = [];
+const W: any = { fail: false, fact: null, calls: [] as string[] };
+const STREETS: Record<string, string[]> = {
+  "м. Одеса": ["вул. Дерибасівська", "просп. Шевченка"],
+  "с. Лиманка": ["вул. Перлинна", "вул. Архітекторська"],
+  "с. Фонтанка": ["вул. Перлинна", "вул. Степова"],
+};
+const HOUSES: Record<string, Record<string, any>> = {
+  "с. Лиманка|вул. Перлинна": { "1": { sub_type_reason: ["GPV2.2"] }, "1/А": { sub_type_reason: ["GPV5.1"] }, "1/Б": { sub_type_reason: ["GPV5.1"] } },
+  "м. Одеса|вул. Дерибасівська": { "5": { sub_type_reason: ["GPV3.2"] }, "7": { sub_type_reason: [] } },
+  "с. Фонтанка|вул. Перлинна": { "1": { sub_type_reason: ["GPV1.1"] } },
+};
+const json = (o: any, status = 200) => new Response(JSON.stringify(o), { status, headers: { "content-type": "application/json" } });
+
+globalThis.fetch = (async (input: any, init: any = {}) => {
+  const url = String(input);
+  if (url.startsWith("https://api.telegram.org/")) {
+    const p = JSON.parse(init.body || "{}");
+    if (url.endsWith("/sendMessage")) SENT.push({ uid: String(p.chat_id), text: p.text, silent: !!p.disable_notification });
+    return json({ ok: true, result: true });
+  }
+  if (url === "https://dtek.test/ua/shutdowns") {
+    if (W.fail) return new Response("Forbidden", { status: 403 });
+    return new Response(`<html><meta name="csrf-token" content="tok"><script>DisconSchedule.fact = ${JSON.stringify(W.fact)}\n</script>`,
+      { headers: { "set-cookie": "sess=abc; Path=/" } });
+  }
+  if (url === "https://dtek.test/ua/ajax") {
+    assert.equal(init.headers["X-CSRF-Token"], "tok");
+    assert.match(init.headers.Cookie, /sess=abc/);
+    const f = Object.fromEntries(new URLSearchParams(init.body));
+    W.calls.push(f.method);
+    if (f.method === "getStreets") return json({ result: true, streets: STREETS });
+    return json({ result: true, data: structuredClone(HOUSES[`${f["data[0][value]"]}|${f["data[1][value]"]}`] || {}) });
+  }
+  if (url.includes("open-meteo")) throw new Error("нет сети в тесте");
+  throw new Error("неожиданный запрос " + url);
+}) as any;
+
+const main = async () => {
+  const { setNow, localToMs } = await import("../lib/time");
+  const { MemoryStore } = await import("../lib/store");
+  const bot = await import("../lib/bot");
+  const store = new MemoryStore();
+  // браузерный путь проверяется отдельно; здесь — запрет на браузер, чтобы падение HTTP было видно
+  process.env.CHROME_PATH = "/nonexistent";
+
+  const D = "2026-12-09", D2 = "2026-12-10";
+  const ts = (d: string) => localToMs(d) / 1000;
+  const hours = (off: number[] = [], extra: Record<string, string> = {}) => {
+    const g: Record<string, string> = {};
+    for (let h = 1; h <= 24; h++) g[h] = off.includes(h) ? "no" : "yes";
+    return { ...g, ...extra };
+  };
+  const setFact = (g51: any, g51tom?: any, update = "09.12.2026 10:10") => {
+    const data: any = { [ts(D)]: { "GPV5.1": g51, "GPV3.2": hours([9, 10]), "GPV2.2": hours() } };
+    if (g51tom) data[ts(D2)] = { "GPV5.1": g51tom, "GPV3.2": hours(), "GPV2.2": hours() };
+    W.fact = { data, update, today: ts(D) };
+  };
+  let uidN = 0;
+  const msg = (uid: number, text: string, name = "Аня") =>
+    ({ update_id: ++uidN, message: { chat: { id: uid, type: "private", first_name: name }, text } });
+  const at = (d: string, h: number, m = 0) => setNow(localToMs(d, h, m));
+  const say = async (uid: number, text: string, name?: string) => { SENT.length = 0; await bot.handleWebhook(msg(uid, text, name), store); return [...SENT]; };
+  const tick = async (opts: any = {}) => { SENT.length = 0; await bot.tick({ store, ...opts }); return [...SENT]; };
+  const to = (m: typeof SENT, uid: number) => m.filter((x) => x.uid === String(uid)).map((x) => x.text);
+  const show = (label: string, m: typeof SENT) => { console.log(`\n===== ${label} → ${m.length}`); for (const x of m) console.log(`--- → ${x.uid}${x.silent ? " (без звука)" : ""}\n${x.text}`); };
+
+  // 10:30–14:30 и 21:00–24:00
+  setFact(hours([12, 13, 14, 22, 23, 24], { "11": "second", "15": "first" }));
+  at(D, 12, 45);
+  await tick({ force: true }); // первый запуск: пользователей нет, но график загружается
+
+  // 1. Владелец (111) — первый пользователь
+  let m = await say(111, "/start", "Влад");
+  assert.ok(to(m, 111)[0].includes("Привет! Это свет-бот") && to(m, 111)[0].includes("Пришли адрес"));
+  m = await say(111, "Лиманка Перлинна 1а");
+  show("владелец: адрес", m);
+  assert.ok(to(m, 111).some((t) => t.includes("Лиманка, Перлинна 1/А → очередь <b>5.1</b>") && t.includes("Сейчас по графику света нет до 14:30")));
+
+  // 2. Аня: пять /start → один ответ (в одной пачке — каждый вебхук отдельно, поэтому проверяем «привет» + владельцу уведомление)
+  m = await say(222, "/start", "Аня");
+  assert.ok(to(m, 111).some((t) => t.includes("подключился(ась): Аня")));
+  m = await say(222, "/today");
+  assert.ok(to(m, 222)[0].includes("У тебя пока нет адресов"));
+  m = await say(222, "Лиманка, Перлинна, 1а");
+  assert.ok(to(m, 222).some((t) => t.includes("Готово")));
+
+  // 3. Разные адреса
+  m = await say(333, "Дерибасовская 5", "Петя");
+  assert.ok(to(m, 333).some((t) => t.includes("Дерибасівська 5 → очередь <b>3.2</b>")), to(m, 333).join("\n"));
+  m = await say(444, "5.1", "Оля");
+  assert.ok(to(m, 444)[0].includes("Подписал на очередь 5.1"));
+  m = await say(555, "5"); assert.ok(to(m, 555)[0].includes("5.1</b> или <b>5.2"));
+  m = await say(666, "Перлинна, 1"); assert.ok(to(m, 666).some((t) => t.includes("есть в нескольких местах")));
+  m = await say(777, "Одеса, Дерибасівська, 99"); assert.ok(to(m, 777).some((t) => t.includes("Нет дома «99»") && t.includes("5, 7")));
+  m = await say(888, "привет"); assert.ok(to(m, 888)[0].includes("Не понял"));
+  m = await say(999, "Лиманка, Жемчужная, 1а"); assert.ok(to(m, 999).some((t) => t.includes("Не нашёл улицу «Жемчужная»") && t.includes("Перлинна")));
+
+  // 4. Изменение графика 5.1 → 111, 222, 444
+  setFact(hours([12, 13, 14, 20, 22, 23, 24], { "11": "second", "15": "first" }), undefined, "09.12.2026 13:00");
+  at(D, 13, 0);
+  m = await tick();
+  show("изменение 5.1", m);
+  const changed = new Set(m.filter((x) => x.text.includes("Изменился график")).map((x) => x.uid));
+  assert.deepEqual([...changed].sort(), ["111", "222", "444"]);
+  assert.ok(to(m, 444)[0].includes("🔌 Очередь <b>5.1</b>") && to(m, 444)[0].includes("было: 10:30–14:30, 21:00–24:00"));
+
+  // 5. Повторный tick — тишина; блокировка — второй параллельный не идёт
+  at(D, 13, 5); m = await tick({ force: true }); assert.equal(m.length, 0, JSON.stringify(m));
+  await store.lock("tick", 10); assert.equal((await bot.tick({ store })).skipped !== undefined, true); await store.unlock("tick");
+
+  // 6. Свет включили 14:30 (tick пришёл в 14:41 из-за разброса Vercel)
+  at(D, 14, 41); m = await tick();
+  show("свет включили", m);
+  assert.deepEqual([...new Set(m.filter((x) => x.text.includes("Свет включили")).map((x) => x.uid))].sort(), ["111", "222", "444"]);
+  assert.ok(to(m, 111).some((t) => t.includes("по графику в 14:30") && t.includes("Следующее отключение: сегодня 19:00–20:00")));
+
+  // 7. Напоминание с запасом: отключение 19:00, tick в 17:40 → «через 1 ч 20 мин»; второй раз не шлёт
+  at(D, 17, 40); m = await tick();
+  show("напоминание заранее", m);
+  assert.deepEqual([...new Set(m.filter((x) => x.text.includes("отключение света")).map((x) => x.uid))].sort(), ["111", "222", "444"]);
+  assert.ok(to(m, 111)[0].includes("Через 1 ч 20 мин"));
+  at(D, 17, 55); m = await tick(); assert.equal(m.filter((x) => x.text.includes("отключение света")).length, 0);
+
+  // 8. Аварийка по адресу 1/А → только 111 и 222
+  HOUSES["с. Лиманка|вул. Перлинна"]["1/А"] = { sub_type: "Екстренні відключення", start_date: "18:10 09.12.2026", end_date: "", sub_type_reason: ["GPV5.1"] };
+  at(D, 18, 10); m = await tick();
+  assert.deepEqual([...new Set(m.filter((x) => x.text.includes("Екстренні")).map((x) => x.uid))].sort(), ["111", "222"]);
+  HOUSES["с. Лиманка|вул. Перлинна"]["1/А"] = { sub_type_reason: ["GPV5.1"] };
+  at(D, 18, 20); m = await tick(); assert.ok(m.some((x) => x.text.includes("больше не показывает")));
+
+  // 9. Сайт ДТЭК лежит → адрес запомнен, потом обработан
+  W.fail = true;
+  at(D, 18, 30); m = await say(1010, "Лиманка, Перлинна, 1Б", "Макс");
+  assert.ok(to(m, 1010).some((t) => t.includes("Адрес запомнил")), to(m, 1010).join("\n"));
+  W.fail = false;
+  at(D, 18, 40); m = await tick();
+  assert.ok(to(m, 1010).some((t) => t.includes("Перлинна 1/Б → очередь <b>5.1</b>")), JSON.stringify(m));
+
+  // 10. /my, /del1, /stop
+  m = await say(222, "/my"); assert.ok(to(m, 222)[0].includes("1. Лиманка, Перлинна 1/А · очередь 5.1 — удалить: /del1"));
+  m = await say(333, "/del1"); assert.ok(to(m, 333)[0].includes("Удалил: Дерибасівська 5"));
+  m = await say(888, "/stop"); assert.ok(to(m, 888)[0].includes("Отписал"));
+  assert.equal(await store.hget("users", "888"), null);
+
+  // 11. Утро: сводка с запасом (tick в 07:41) всем с подписками, один раз
+  setFact(hours([12, 13, 14, 20, 22, 23, 24]), hours([9, 10]));
+  at(D2, 7, 41); m = await tick({ force: true });
+  show("утро", m.filter((x) => x.text.includes("Доброе утро")).slice(0, 1));
+  const mor = new Set(m.filter((x) => x.text.includes("Доброе утро")).map((x) => x.uid));
+  assert.deepEqual([...mor].sort(), ["1010", "111", "222", "444"]);
+  at(D2, 8, 0); m = await tick(); assert.equal(m.filter((x) => x.text.includes("Доброе утро")).length, 0);
+
+  // 12. Ночное «свет включили» без звука (отключение 21:00–24:00)
+  const night = await store.hgetall("sent");
+  await store.hdel("sent", ...Object.keys(night).filter((k) => k.includes("|on|")));
+  at(D2, 0, 5);
+  m = await tick();
+  // (вчерашнее 21–24 закончилось в 00:00 — до 60 мин после конца ещё сообщаем)
+  const on = m.filter((x) => x.text.includes("Свет включили") && x.text.includes("21:00–24:00"));
+  assert.ok(on.length && on.every((x) => x.silent), JSON.stringify(m.map((x) => [x.uid, x.silent, x.text.slice(0, 40)])));
+
+  // 13. Вебхук сам запускает проверку, если расписание Vercel давно не срабатывало
+  await store.hset("meta", { last_tick: String(localToMs(D2, 0, 0)) });
+  at(D2, 2, 0);
+  const before = Number(await store.hget("meta", "last_tick"));
+  await say(222, "/status");
+  assert.ok(Number(await store.hget("meta", "last_tick")) > before);
+
+  // 14. checkSecret
+  assert.ok(bot.checkSecret(new Request("https://x/api/tick?key=s3cret")));
+  assert.ok(bot.checkSecret(new Request("https://x/api/tick", { headers: { authorization: "Bearer s3cret" } })));
+  assert.ok(!bot.checkSecret(new Request("https://x/api/tick?key=nope")));
+  assert.match(bot.webhookSecret(), /^[0-9a-f]{48}$/);
+
+  console.log("\nNEXT-ВЕРСИЯ: ВСЁ ОК");
+};
+main().catch((e) => { console.error(e); process.exit(1); });

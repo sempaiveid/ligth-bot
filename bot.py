@@ -918,6 +918,9 @@ def get_updates(tg, state, poll: int = 0) -> list:
         ups = tg.call("getUpdates", http_timeout=poll + 15, offset=state.get("tg_offset", 0),
                       timeout=poll, allowed_updates=["message"])
     except Exception as e:
+        if "webhook" in str(e).lower():
+            log("бот переехал на вебхук (Vercel) — эта версия останавливается")
+            raise SystemExit(0)
         log(f"getUpdates: {e}")
         return []
     if ups:
@@ -1486,8 +1489,16 @@ def main() -> int:
     p.add_argument("--interval", type=int, default=300, help="как часто проверять сайт ДТЭК в --loop, сек")
     p.add_argument("--max-minutes", type=float, default=0, help="в --loop: завершиться через N минут (0 — никогда)")
     p.add_argument("--dry-run", action="store_true", help="не отправлять, а печатать сообщения")
+    p.add_argument("--webhook-active", action="store_true", help="напечатать true, если у бота включён вебхук")
     args = p.parse_args()
     DRY_RUN = args.dry_run
+    if args.webhook_active:
+        try:
+            url = Telegram(env("TELEGRAM_BOT_TOKEN")).call("getWebhookInfo").get("url")
+        except Exception:
+            url = ""
+        print("true" if url else "false")
+        return 0
     if not args.loop:
         return run_once()
     SLEEP_WINDOW, ALWAYS_ON = args.interval, True

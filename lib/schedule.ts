@@ -1,0 +1,129 @@
+import { addDays, diffDays, hhmm, localToMs, parts, weekday } from "./time";
+
+// Каждый час — два получаса: '1' свет есть, '0' света нет, '?' возможно отключение
+const HOUR: Record<string, string> = {
+  yes: "11", no: "00", first: "01", second: "10", maybe: "??", mfirst: "?1", msecond: "1?",
+};
+export const WD = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"];
+
+export type Sched = Record<string, string>; // дата → 48 символов
+export type Interval = { s: number; e: number; k: string };
+
+export function normGroup(g: string): string {
+  const m = String(g).match(/(\d+(?:\.\d+)?)/);
+  return m ? `GPV${m[1]}` : String(g).trim();
+}
+export const showGroup = (g: string) => String(g).replace("GPV", "");
+
+/** fact.data: ключ — полночь по Киеву (unix сек) → график всех очередей. */
+export function factDays(fact: any): Record<string, any> {
+  const out: Record<string, any> = {};
+  for (const [k, day] of Object.entries(fact?.data || {})) {
+    const ts = Number(k);
+    if (!Number.isFinite(ts) || !day || typeof day !== "object") continue;
+    out[parts((ts + 3 * 3600) * 1000).date] = day;
+  }
+  return out;
+}
+
+export function daySlots(day: any, group: string): string | null {
+  const g = day?.[group];
+  if (!g || typeof g !== "object") return null;
+  let s = "";
+  for (let h = 1; h <= 24; h++) s += HOUR[String(g[String(h)] ?? "yes").toLowerCase()] ?? "??";
+  return s;
+}
+
+export function groupDays(fact: any, group: string, todayDate: string): Sched {
+  const out: Sched = {};
+  for (const [d, day] of Object.entries(factDays(fact))) {
+    if (diffDays(d, todayDate) < 0) continue;
+    const slots = daySlots(day, group);
+    if (slots !== null) out[d] = slots;
+  }
+  return out;
+}
+
+export function intervals(slots: string): [number, number, string][] {
+  const res: [number, number, string][] = [];
+  let i = 0;
+  while (i < slots.length) {
+    let j = i;
+    while (j < slots.length && slots[j] === slots[i]) j++;
+    if (slots[i] === "0" || slots[i] === "?") res.push([i, j, slots[i]]);
+    i = j;
+  }
+  return res;
+}
+
+export const tIdx = (i: number) => `${String(Math.floor(i / 2)).padStart(2, "0")}:${i % 2 ? "30" : "00"}`;
+
+export function fmtDur(minutes: number): string {
+  const total = Math.round(minutes);
+  const h = Math.floor(total / 60), m = total % 60;
+  if (h && m === 30) return `${h},5 ч`;
+  if (h && m) return `${h} ч ${m} мин`;
+  return h ? `${h} ч` : `${m} мин`;
+}
+
+export function dayTitle(d: string, todayDate: string): string {
+  const rel = ({ 0: "Сегодня", 1: "Завтра" } as Record<number, string>)[diffDays(d, todayDate)];
+  const base = `${WD[weekday(d)]} ${d.slice(8, 10)}.${d.slice(5, 7)}`;
+  return rel ? `${rel}, ${base}` : base;
+}
+
+export function relDay(d: string, todayDate: string): string {
+  const rel = ({ 0: "сегодня", 1: "завтра" } as Record<number, string>)[diffDays(d, todayDate)];
+  return rel || `${WD[weekday(d)]} ${d.slice(8, 10)}.${d.slice(5, 7)}`;
+}
+
+export function fmtDay(slots: string | null | undefined, d: string, todayDate: string, title = true): string {
+  const lines = title ? [`<b>${dayTitle(d, todayDate)}</b>`] : [];
+  if (!slots) return [...lines, "ДТЭК ещё не опубликовал график"].join("\n");
+  const ivs = intervals(slots);
+  const off = ivs.filter(([, , k]) => k === "0").reduce((a, [s, e]) => a + (e - s), 0) * 30;
+  if (!off) lines.push("🟢 Отключений нет");
+  for (const [s, e, k] of ivs) {
+    lines.push(k === "0" ? `🔴 ${tIdx(s)}–${tIdx(e)} · ${fmtDur((e - s) * 30)}` : `🟡 ${tIdx(s)}–${tIdx(e)} · возможно`);
+  }
+  if (off) lines.push(`Без света: ${fmtDur(off)}`);
+  return lines.join("\n");
+}
+
+export function shortDay(slots: string): string {
+  return intervals(slots).filter(([, , k]) => k === "0").map(([s, e]) => `${tIdx(s)}–${tIdx(e)}`).join(", ") || "без отключений";
+}
+
+/** Интервалы с реальным временем, склеенные через полночь. */
+export function timeline(sched: Sched): Interval[] {
+  const res: Interval[] = [];
+  for (const d of Object.keys(sched || {}).sort()) {
+    const slots = sched[d];
+    if (!slots) continue;
+    const midnight = localToMs(d);
+    for (let i = 0; i < slots.length; i++) {
+      const s = midnight + i * 30 * 60000, e = s + 30 * 60000, k = slots[i];
+      const last = res[res.length - 1];
+      if (last && last.k === k && last.e === s) last.e = e;
+      else res.push({ s, e, k });
+    }
+  }
+  return res.filter((x) => x.k === "0" || x.k === "?");
+}
+
+export function fmtEnd(e: number, refDate: string): string {
+  const p = parts(e);
+  const days = diffDays(p.date, refDate);
+  if (days === 1 && p.h === 0 && p.mi === 0) return "24:00";
+  return hhmm(e) + (days >= 1 ? " (завтра)" : "");
+}
+
+export function isUnscheduled(subType: string): boolean {
+  const s = (subType || "").toLowerCase();
+  return ["екстрен", "аварі", "планов", "ремонт", "экстрен", "авари"].some((w) => s.includes(w));
+}
+
+export function horizonOf(sched: Sched): number {
+  const days = Object.keys(sched || {}).sort();
+  return days.length ? localToMs(addDays(days[days.length - 1], 1)) : 0;
+}

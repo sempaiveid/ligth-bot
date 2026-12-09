@@ -1,9 +1,8 @@
 name: svet-bot
 
-# Бот работает часовыми сменами. В начале каждой смены он ставит в очередь
-# следующую, поэтому всегда на связи и отвечает сразу. Сайт ДТЭК проверяет
-# каждые 5 минут.
-# Остановить: Actions → svet-bot → «…» → Disable workflow.
+# Старая версия бота на GitHub Actions. Работает часовыми сменами: каждая смена
+# в начале ставит в очередь следующую. Как только бот подключён к Vercel
+# (открыта /api/setup → у бота включён вебхук), эта цепочка сама выключается.
 on:
   schedule:
     - cron: "*/30 * * * *"   # запасной перезапуск, если цепочка смен оборвётся
@@ -16,30 +15,45 @@ on:
 
 permissions:
   contents: read
-  actions: write              # ставить следующую смену и не дать GitHub выключить расписание
+  actions: write
 
 concurrency:
   group: svet-bot
-  cancel-in-progress: false   # новая смена ждёт, пока закончится текущая
+  cancel-in-progress: false
 
 jobs:
   bot:
     runs-on: ubuntu-latest
     timeout-minutes: 75
     steps:
+      - uses: actions/checkout@v4
+
+      - name: Moved to Vercel?
+        id: mode
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+        run: echo "webhook=$(python3 bot.py --webhook-active)" >> "$GITHUB_OUTPUT"
+
+      - name: Stop — бот теперь на Vercel
+        if: steps.mode.outputs.webhook == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/bot.yml/disable"
+
       - name: Queue next shift
+        if: steps.mode.outputs.webhook != 'true'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh api -X POST "repos/${{ github.repository }}/actions/workflows/bot.yml/dispatches" -f ref=main
 
-      - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
+        if: steps.mode.outputs.webhook != 'true'
         with:
           python-version: "3.12"
 
       - name: Restore state
+        if: steps.mode.outputs.webhook != 'true'
         uses: actions/cache/restore@v4
         with:
           path: state
@@ -47,20 +61,18 @@ jobs:
           restore-keys: svet-state-
 
       - name: Run bot (1 hour)
+        if: steps.mode.outputs.webhook != 'true'
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          ADDRESSES: ${{ secrets.ADDRESSES }}      # только для переноса старых настроек
+          ADDRESSES: ${{ secrets.ADDRESSES }}
           LEAD_MINUTES: ${{ vars.LEAD_MINUTES || '60' }}
-          MIRROR_URL: ${{ vars.MIRROR_URL }}
           MORNING_TIME: ${{ vars.MORNING_TIME || '08:00' }}
           MORNING_NOW: ${{ inputs.morning_now }}
-          WEATHER_LAT: ${{ vars.WEATHER_LAT }}
-          WEATHER_LON: ${{ vars.WEATHER_LON }}
           STATE_FILE: state/state.json
         run: python bot.py --loop --interval 300 --max-minutes 58
 
       - name: Save state
-        if: always()
+        if: always() && steps.mode.outputs.webhook != 'true'
         uses: actions/cache/save@v4
         with:
           path: state
@@ -71,7 +83,7 @@ jobs:
         run: sleep 600
 
       - name: Keep schedule alive
-        if: always()
+        if: always() && steps.mode.outputs.webhook != 'true'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
