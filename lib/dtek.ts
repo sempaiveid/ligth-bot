@@ -78,7 +78,6 @@ type Cached<T> = { at: number; data: T };
 
 const STREETS_TTL = 3 * 86400e3;   // справочник улиц меняется редко
 const HOUSES_TTL = 12 * 3600e3;    // дома и очереди на улице
-const SESSION_TTL = 20 * 60e3;     // куки браузерной сессии для запросов без браузера
 let memStreets: Cached<Record<string, string[]>> | null = null; // живёт, пока функция «тёплая»
 
 /** Сайт ДТЭК: сначала обычный запрос, если не пускают — headless Chromium. Страница грузится один раз. */
@@ -94,7 +93,6 @@ export class Dtek {
   private page: any = null;
   private streetsCache: Record<string, string[]> | null = null;
   private housesCache = new Map<string, Record<string, any>>();
-  private triedSession = false;
   private freshHouses = new Set<string>();
 
   /** store — для кэша справочника улиц, домов и сессии в базе. */
@@ -179,10 +177,6 @@ export class Dtek {
       "(document.querySelector('meta[name=\"csrf-token\"]') || {}).content || ''"));
     this.mode = "browser";
     this.name = "сайт ДТЭК (браузер)";
-    try {
-      const cookies = (await this.page.cookies()).map((c: any) => `${c.name}=${c.value}`).join("; ");
-      await this.putCached("session", { cookies, csrf: this.csrf });
-    } catch { /* без кэша сессии */ }
   }
 
   private async httpAjax(body: string, csrf: string, cookies: string): Promise<any> {
@@ -199,17 +193,8 @@ export class Dtek {
 
   async ajax(fields: Fields): Promise<any> {
     const body = new URLSearchParams(fields).toString();
-    if (!this.mode && !this.triedSession) { // браузер ещё не открывали — пробуем куки прошлой сессии
-      this.triedSession = true;
-      const sess = await this.getCached<{ cookies: string; csrf: string }>("session", SESSION_TTL);
-      if (sess) {
-        try {
-          const res = await this.httpAjax(body, sess.csrf, sess.cookies);
-          this.csrf = sess.csrf; this.cookies = sess.cookies; this.mode = "http"; this.name = "сайт ДТЭК (сессия)";
-          return res;
-        } catch { /* сессия протухла — откроем браузер */ }
-      }
-    }
+    // Куки прошлой сессии не переиспользуем: у каждого запуска функции на Vercel свой IP, и чужие куки
+    // настораживают защиту сайта — после этого она не пускает и браузер. Справочник и дома и так берутся из базы.
     if (!this.mode && !(await this.ready())) throw new SourceError(this.err || "сайт ДТЭК недоступен");
     if (this.mode === "http") {
       try {
