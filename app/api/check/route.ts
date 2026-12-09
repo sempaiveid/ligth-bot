@@ -40,6 +40,15 @@ export async function GET(req: Request) {
     try {
       const ok = await d.ready();
       out.dtek = { ok, source: d.name, error: d.err || null, days: ok ? Object.keys(factDays(d.fact)) : [], ms: Date.now() - t0 };
+      if (ok && q.has("streets")) {
+        const t1 = Date.now();
+        try {
+          out.dtek.settlements = Object.keys(await d.streets(true)).length;
+        } catch (e: any) {
+          out.dtek.streetsError = String(e?.message || e);
+        }
+        out.dtek.streetsMs = Date.now() - t1;
+      }
     } finally {
       await d.close();
     }
