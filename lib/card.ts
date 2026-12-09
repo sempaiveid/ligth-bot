@@ -112,7 +112,7 @@ export function cardElement(d: CardData): El {
     backgroundColor: C.bg, backgroundImage: "linear-gradient(160deg, #0f1a30 0%, #0b1220 55%, #0a0f1c 100%)" },
   box({ justifyContent: "space-between", alignItems: "flex-start" },
     box({ flexDirection: "column" },
-      txt("СВЕТ-БОТ · ДТЭК ОДЕССКИЕ ЭЛЕКТРОСЕТИ", { color: C.dim, fontSize: 20, fontWeight: 600, letterSpacing: 2 }),
+      txt("ЕСТЬ СВЕТ? · ДТЭК ОДЕССКИЕ ЭЛЕКТРОСЕТИ", { color: C.dim, fontSize: 20, fontWeight: 600, letterSpacing: 2 }),
       txt(d.title, { color: C.text, fontSize: 60, fontWeight: 700, marginTop: 10 }),
       d.subtitle ? txt(d.subtitle, { color: C.muted, fontSize: 30, marginTop: 4 }) : null),
     status),

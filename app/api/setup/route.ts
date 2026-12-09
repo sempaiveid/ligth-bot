@@ -1,4 +1,4 @@
-import { BOT_COMMANDS, BOT_DESCRIPTION, BOT_SHORT_DESCRIPTION, checkSecret, tick, webhookSecret } from "@/lib/bot";
+import { BOT_COMMANDS, BOT_DESCRIPTION, BOT_NAME, BOT_SHORT_DESCRIPTION, checkSecret, tick, webhookSecret } from "@/lib/bot";
 import { CRON_SECRET, TELEGRAM_TOKEN } from "@/lib/config";
 import { getStore } from "@/lib/store";
 import { createHash } from "crypto";
@@ -32,6 +32,11 @@ export async function GET(req: Request) {
     await tg("setMyCommands", { commands: BOT_COMMANDS });
     await tg("setMyDescription", { description: BOT_DESCRIPTION });
     await tg("setMyShortDescription", { short_description: BOT_SHORT_DESCRIPTION });
+    // имя меняем, только если другое (у Telegram на это жёсткий лимит частоты)
+    if ((await tg("getMyName"))?.name !== BOT_NAME) {
+      await tg("setMyName", { name: BOT_NAME });
+      lines.push(`✅ Имя бота: ${BOT_NAME}`);
+    }
     // аватарка: ставим, только если файл изменился (иначе у бота копились бы одинаковые фото)
     try {
       const av = await readFile(path.join(process.cwd(), "assets", "avatar.jpg"));

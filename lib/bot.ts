@@ -229,7 +229,7 @@ function myText(st: State, uid: string): string {
 
 function welcomeText(st: State, uid: string): string {
   const has = !!st.users[uid]?.subs?.length;
-  return ["👋 <b>Привет! Это свет-бот</b>", "Графики отключений <b>ДТЭК Одесские электросети</b>.", "",
+  return [`👋 <b>Привет! Это «${BOT_NAME}»</b>`, "Графики отключений <b>ДТЭК Одесские электросети</b>.", "",
     featuresText(), "", has ? myText(st, uid) : howTo(true)].join("\n");
 }
 
@@ -588,7 +588,7 @@ async function handleMessage(ctx: Ctx, msg: any) {
     st.users[uid] = { name: personName(chat), subs: [], joined: now() };
     await ctx.saveUser(uid);
     if (await ctx.store.hsetnx("meta", "owner", uid)) st.meta.owner = uid;
-    else { st.meta.owner ||= (await ctx.store.hget("meta", "owner")) || ""; await ctx.owner(`👤 К свет-боту подключился(ась): <b>${esc(personName(chat))}</b>`); }
+    else { st.meta.owner ||= (await ctx.store.hget("meta", "owner")) || ""; await ctx.owner(`👤 К боту подключился(ась): <b>${esc(personName(chat))}</b>`); }
   }
   const u = st.users[uid];
   if (loc) return void (await handleLocation(ctx, uid, loc));
@@ -1010,9 +1010,12 @@ export const BOT_COMMANDS = [
   { command: "morning", description: "☀️ Утренняя сводка сейчас" },
   { command: "stop", description: "Отписаться от всего" },
 ];
+/** Имя бота в Telegram (вверху чата и в списке чатов). Ник (@…) меняется только в @BotFather. */
+export const BOT_NAME = "Есть свет? 💡";
+
 export const BOT_DESCRIPTION =
   "💡 Графики отключений света ДТЭК Одесские электросети.\n\n" +
-  "Пришли адрес — и я буду:\n⏰ предупреждать перед отключением\n💡 писать, когда включат свет\n" +
+  "Пришли адрес или геолокацию — и я буду:\n⏰ предупреждать перед отключением\n💡 писать, когда включат свет\n" +
   "📬 присылать график на завтра и его изменения\n⚡ сообщать о внеплановых отключениях\n☀️ по утрам — свет и погода на день";
 export const BOT_SHORT_DESCRIPTION = "Графики отключений ДТЭК Одесса: напоминания, «свет включили», погода.";
 
