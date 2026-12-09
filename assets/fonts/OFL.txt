@@ -1,0 +1,5 @@
+Inter (subset: Latin + Cyrillic), https://rsms.me/inter/
+Copyright 2016-2023 The Inter Project Authors (https://github.com/rsms/inter)
+
+This Font Software is licensed under the SIL Open Font License, Version 1.1.
+
