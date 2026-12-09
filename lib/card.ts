@@ -131,3 +131,7 @@ export async function renderCard(d: CardData): Promise<Buffer> {
   const res = new ImageResponse(cardElement(d) as any, { width: W, height: cardHeight(d), fonts: (await loadFonts()) as any });
   return Buffer.from(await res.arrayBuffer());
 }
+
+/** Разогрев (шрифты + wasm) — пока бот ждёт базу, чтобы первая картинка не тормозила ответ. */
+let warm: Promise<unknown> | null = null;
+export const prewarmCard = () => (warm ||= renderCard({ title: "·", days: [] }).catch(() => { warm = null; }));

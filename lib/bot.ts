@@ -12,7 +12,7 @@ import {
 import { getStore, type Store } from "./store";
 import { CAPTION_MAX, makeSender, tgSoft, visibleLen, type Sender } from "./telegram";
 import { addDays, diffDays, hhmm, localToMs, now, parts, today } from "./time";
-import { renderCard, type CardData } from "./card";
+import { prewarmCard, renderCard, type CardData } from "./card";
 import { warmWeather, weatherText } from "./weather";
 
 // ================================================================ состояние
@@ -718,6 +718,7 @@ export async function handleWebhook(update: any, store: Store = getStore()) {
   const t0 = Date.now();
   const chat = update?.message?.chat;
   const typing = chat?.type === "private" ? tgSoft("sendChatAction", { chat_id: chat.id, action: "typing" }).catch(() => {}) : null;
+  if (["/today", "/tomorrow", "/morning"].includes(intent(String(update?.message?.text || "")))) void prewarmCard();
   const st = await loadState(store);
   const dbMs = Date.now() - t0;
   const ctx = new Ctx(store, st);
