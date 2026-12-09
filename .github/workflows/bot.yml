@@ -1,0 +1,63 @@
+name: svet-bot
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"   # каждые 10 минут (GitHub иногда запускает с опозданием)
+  workflow_dispatch:          # кнопка «Run workflow» для ручного запуска
+
+permissions:
+  contents: read
+  actions: write              # чтобы GitHub не выключил расписание через 60 дней
+
+concurrency:
+  group: svet-bot
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Restore state
+        uses: actions/cache/restore@v4
+        with:
+          path: state
+          key: svet-state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: svet-state-
+
+      - name: Browser cache (нужен, только если сайт ДТЭК не пускает обычные запросы)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-v1
+
+      - name: Check schedule and notify
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          ADDRESSES: ${{ secrets.ADDRESSES }}
+          LEAD_MINUTES: ${{ vars.LEAD_MINUTES || '60' }}
+          MIRROR_URL: ${{ vars.MIRROR_URL }}
+          STATE_FILE: state/state.json
+          SLEEP_WINDOW: "540"        # ждать до 9 мин, чтобы напоминание пришло точно вовремя
+        run: python bot.py
+
+      - name: Save state
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: state
+          key: svet-state-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Keep schedule alive
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/bot.yml/enable" >/dev/null
