@@ -49,6 +49,7 @@ FAIL_ALERT_AFTER = int(env("FAIL_ALERT_AFTER", "6"))
 STATE_FILE = env("STATE_FILE", "state/state.json")
 MIRROR_URL = env("MIRROR_URL", "")
 RESOLVE_RETRY_HOURS = 6
+RESOLVER_VERSION = 2  # при изменении логики поиска адреса — сразу пробуем заново
 UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 
@@ -287,7 +288,9 @@ def norm_street(s):
 
 
 def norm_house(s: str) -> str:
-    return re.sub(r"[\s\-–_]", "", str(s).lower().translate(HOUSE_LAT))
+    s = re.sub(r"[\s\-–_]", "", str(s).lower().translate(HOUSE_LAT))
+    # ДТЭК пишет литеру через слэш: «1/А» == «1а» (но «1/1» ≠ «11»)
+    return re.sub(r"(?<=\d)[/\\](?=[^\d/\\])", "", s)
 
 
 def best_match(query: str, candidates, normf) -> list:
@@ -375,13 +378,14 @@ def house_info(rec: dict) -> dict:
 def lookup_home(src, a: dict, st: dict, cache: dict) -> dict:
     res = st.get("resolved")
     if not res:
-        if st.get("err") and st.get("err_at"):
+        if st.get("err") and st.get("err_at") and st.get("err_v") == RESOLVER_VERSION:
             if now() - dt.datetime.fromisoformat(st["err_at"]) < dt.timedelta(hours=RESOLVE_RETRY_HOURS):
                 raise AddressError(st["err"])
         try:
             res = resolve_address(src, a, cache)
         except AddressError:
             st["err_at"] = now().isoformat()
+            st["err_v"] = RESOLVER_VERSION
             raise
         st["resolved"] = res
     key = (res["city"], res["street"])
