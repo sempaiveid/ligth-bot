@@ -33,7 +33,7 @@ function timeline(slots: string | null, nowMin?: number): El {
   const segs: El[] = [];
   if (!slots) {
     segs.push(box({ width: BAR_W, height: BAR_H, background: C.line, alignItems: "center", justifyContent: "center" },
-      txt("ДТЭК ещё не опубликовал график", { color: C.muted, fontSize: 26 })));
+      txt("ДТЕК ще не опублікував графік", { color: C.muted, fontSize: 26 })));
   } else {
     let i = 0;
     while (i < slots.length) {
@@ -69,14 +69,14 @@ const pill = (s: string, color: string, bg: string) =>
 function dayBlock(d: CardDay): El {
   const ivs = d.slots ? intervals(d.slots) : [];
   const offMin = ivs.filter(([, , k]) => k === "0").reduce((a, [s, e]) => a + (e - s), 0) * 30;
-  const right = !d.slots ? txt("ждём график", { color: C.muted, fontSize: 28 })
-    : offMin ? txt(`без света ${fmtDur(offMin)}`, { color: C.off, fontSize: 28, fontWeight: 600 })
-      : txt("весь день со светом", { color: C.on, fontSize: 28, fontWeight: 600 });
+  const right = !d.slots ? txt("чекаємо на графік", { color: C.muted, fontSize: 28 })
+    : offMin ? txt(`без світла ${fmtDur(offMin)}`, { color: C.off, fontSize: 28, fontWeight: 600 })
+      : txt("весь день зі світлом", { color: C.on, fontSize: 28, fontWeight: 600 });
   const pills = !d.slots ? [] : ivs.length
     ? ivs.map(([s, e, k]) => k === "0"
       ? pill(`${tIdx(s)}–${tIdx(e)} · ${fmtDur((e - s) * 30)}`, "#ffb3c0", C.offSoft)
-      : pill(`${tIdx(s)}–${tIdx(e)} · возможно`, "#ffd88a", C.maybeSoft))
-    : [pill("Отключений нет", "#9ff0cf", C.onSoft)];
+      : pill(`${tIdx(s)}–${tIdx(e)} · можливо`, "#ffd88a", C.maybeSoft))
+    : [pill("Відключень немає", "#9ff0cf", C.onSoft)];
   return box({ flexDirection: "column", background: C.panel, borderRadius: 28, padding: `28px ${INNER}px 16px`, marginTop: 24 },
     box({ justifyContent: "space-between", alignItems: "baseline" },
       box({ alignItems: "baseline" },
@@ -90,9 +90,9 @@ function dayBlock(d: CardDay): El {
 function legend(): El {
   const dot = (c: string, s: string) => box({ alignItems: "center", marginRight: 26 },
     box({ width: 18, height: 18, borderRadius: 9, background: c, marginRight: 10 }), txt(s, { color: C.muted, fontSize: 24 }));
-  return box({ alignItems: "center" }, dot(C.on, "свет"), dot(C.off, "нет света"), dot(C.maybe, "возможно"),
+  return box({ alignItems: "center" }, dot(C.on, "світло"), dot(C.off, "нема світла"), dot(C.maybe, "можливо"),
     box({ alignItems: "center" }, box({ width: 6, height: 22, borderRadius: 3, background: "#fff", marginRight: 10 }),
-      txt("сейчас", { color: C.muted, fontSize: 24 })));
+      txt("зараз", { color: C.muted, fontSize: 24 })));
 }
 
 const pillRows = (d: CardDay) => (d.slots ? Math.max(1, Math.ceil(intervals(d.slots).length / 3)) : 0);
@@ -112,7 +112,7 @@ export function cardElement(d: CardData): El {
     backgroundColor: C.bg, backgroundImage: "linear-gradient(160deg, #0f1a30 0%, #0b1220 55%, #0a0f1c 100%)" },
   box({ justifyContent: "space-between", alignItems: "flex-start" },
     box({ flexDirection: "column" },
-      txt("ЕСТЬ СВЕТ? · ДТЭК ОДЕССКИЕ ЭЛЕКТРОСЕТИ", { color: C.dim, fontSize: 20, fontWeight: 600, letterSpacing: 2 }),
+      txt("Є СВІТЛО? · ДТЕК ОДЕСЬКІ ЕЛЕКТРОМЕРЕЖІ", { color: C.dim, fontSize: 20, fontWeight: 600, letterSpacing: 2 }),
       txt(d.title, { color: C.text, fontSize: 60, fontWeight: 700, marginTop: 10 }),
       d.subtitle ? txt(d.subtitle, { color: C.muted, fontSize: 30, marginTop: 4 }) : null),
     status),

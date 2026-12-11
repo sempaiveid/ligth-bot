@@ -51,8 +51,8 @@ export function findCsrf(page: string): string {
 
 function checkFact(fact: any, page = ""): any {
   if (fact && typeof fact === "object" && fact.data && typeof fact.data === "object") return fact;
-  const hint = /incapsula|captcha/i.test(page) ? " (защита от ботов)" : "";
-  throw new SourceError("на странице нет DisconSchedule.fact" + hint);
+  const hint = /incapsula|captcha/i.test(page) ? " (захист від ботів)" : "";
+  throw new SourceError("на сторінці немає DisconSchedule.fact" + hint);
 }
 
 function parseAjax(txt: string): any {
@@ -60,7 +60,7 @@ function parseAjax(txt: string): any {
   try {
     obj = JSON.parse(txt);
   } catch {
-    throw new SourceError("ajax вернул не JSON");
+    throw new SourceError("ajax повернув не JSON");
   }
   if (!obj || ![true, 1, "true"].includes(obj.result)) throw new SourceError(`ajax result=${obj?.result}`);
   return obj;
@@ -143,7 +143,7 @@ export class Dtek {
     this.csrf = findCsrf(page);
     this.cookies = (r.headers.getSetCookie?.() || []).map((c) => c.split(";")[0]).join("; ");
     this.mode = "http";
-    this.name = "сайт ДТЭК";
+    this.name = "сайт ДТЕК";
   }
 
   private async openBrowser() {
@@ -176,7 +176,7 @@ export class Dtek {
     this.csrf = findCsrf(html) || (await this.page.evaluate(
       "(document.querySelector('meta[name=\"csrf-token\"]') || {}).content || ''"));
     this.mode = "browser";
-    this.name = "сайт ДТЭК (браузер)";
+    this.name = "сайт ДТЕК (браузер)";
   }
 
   private async httpAjax(body: string, csrf: string, cookies: string): Promise<any> {
@@ -195,7 +195,7 @@ export class Dtek {
     const body = new URLSearchParams(fields).toString();
     // Куки прошлой сессии не переиспользуем: у каждого запуска функции на Vercel свой IP, и чужие куки
     // настораживают защиту сайта — после этого она не пускает и браузер. Справочник и дома и так берутся из базы.
-    if (!this.mode && !(await this.ready())) throw new SourceError(this.err || "сайт ДТЭК недоступен");
+    if (!this.mode && !(await this.ready())) throw new SourceError(this.err || "сайт ДТЕК недоступний");
     if (this.mode === "http") {
       try {
         return await this.httpAjax(body, this.csrf, this.cookies);
@@ -207,7 +207,7 @@ export class Dtek {
     try {
       txt = await this.page.evaluate(`(${JS_AJAX})(${JSON.stringify([BASE + "/ua/ajax", body, this.csrf])})`);
     } catch (e: any) {
-      throw new SourceError(`ajax в браузере: ${e?.message || e}`);
+      throw new SourceError(`ajax у браузері: ${e?.message || e}`);
     }
     return parseAjax(txt);
   }
@@ -222,7 +222,7 @@ export class Dtek {
     }
     if (!this.streetsCache || force) {
       const st = (await this.ajax([["method", "getStreets"]])).streets;
-      if (!st || typeof st !== "object") throw new SourceError("getStreets: пустой список");
+      if (!st || typeof st !== "object") throw new SourceError("getStreets: порожній список");
       this.streetsCache = {};
       for (const [c, v] of Object.entries(st)) {
         this.streetsCache[c] = (Array.isArray(v) ? v : Object.values(v || {})).filter((x) => typeof x === "string") as string[];
@@ -256,7 +256,7 @@ export class Dtek {
         ["data[1][name]", "street"], ["data[1][value]", street],
         ["data[2][name]", "house_num"], ["data[2][value]", ""],
       ])).data;
-      if (!data || typeof data !== "object") throw new SourceError("getHomeNum: нет data");
+      if (!data || typeof data !== "object") throw new SourceError("getHomeNum: немає data");
       const out: Record<string, any> = {};
       for (const [k, v] of Object.entries(data)) if (k !== "-" && v && typeof v === "object") out[k] = v;
       this.housesCache.set(key, out);

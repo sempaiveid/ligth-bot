@@ -25,7 +25,7 @@ async function bench(store: Store) {
 
 // Диагностика: /api/check?key=CRON_SECRET[&db][&dtek] — скорость базы и доступ к сайту ДТЭК.
 export async function GET(req: Request) {
-  if (!checkSecret(req)) return Response.json({ ok: false, error: "нужен ключ" }, { status: 401 });
+  if (!checkSecret(req)) return Response.json({ ok: false, error: "потрібен ключ" }, { status: 401 });
   const q = new URL(req.url).searchParams;
   const out: Record<string, any> = { region: process.env.VERCEL_REGION || null, dbRegion: dbRegion() };
   if (q.has("db")) {
@@ -36,7 +36,7 @@ export async function GET(req: Request) {
     }
     out.active = getStore().kind;
   }
-  if (q.has("dtek") || (!q.has("db") && !q.has("card") && !q.has("geo"))) {
+  if (q.has("dtek") || (!q.has("db") && !q.has("card") && !q.has("geo") && !q.has("addrs"))) {
     const t0 = Date.now();
     const d = new Dtek(q.has("cache") ? getStore() : undefined);
     try {
@@ -69,10 +69,27 @@ export async function GET(req: Request) {
       await d.close();
     }
   }
+  if (q.has("addrs")) {
+    // адреса подписчиков: что записано в базе и что сейчас показывает ДТЕК по дому
+    const store = getStore();
+    const d = new Dtek(store);
+    try {
+      const addrs = await store.hgetall("addrs");
+      out.addrs = [];
+      for (const v of Object.values(addrs)) {
+        const a = JSON.parse(v);
+        let live: any = null;
+        try { live = (await d.houses(a.city, a.street, true))[a.house] || null; } catch (e: any) { live = { error: String(e?.message || e) }; }
+        out.addrs.push({ house: `${a.city}, ${a.street}, ${a.house}`, group: a.group, saved: a.home, live });
+      }
+    } finally {
+      await d.close();
+    }
+  }
   if (q.has("card")) {
     // отрисовка картинки на сервере (шрифты, wasm): два раза — холодный и тёплый
-    const demo = { title: "Очередь 5.1", status: { on: true, text: "Свет есть" },
-      days: [{ label: "Сегодня", sub: "ср 09.12", slots: "1".repeat(20) + "0".repeat(8) + "1".repeat(20), nowMin: 600 }] };
+    const demo = { title: "Черга 5.1", status: { on: true, text: "Світло є" },
+      days: [{ label: "Сьогодні", sub: "ср 09.12", slots: "1".repeat(20) + "0".repeat(8) + "1".repeat(20), nowMin: 600 }] };
     const ms: number[] = [];
     let bytes = 0;
     try {

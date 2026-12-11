@@ -15,7 +15,7 @@ const hours = (codes: number[], temps: number[], probs: number[]) => {
   const b: WxInfo = { ...base, code: 63, desc: "", emoji: "", tmin: 2, tmax: 7, prob: 80, rain: 6.4, wind: 9, gusts: 15,
     hours: hours([3, 3, 61, 63, 63, 80, 3, 71], [3, 2, 3, 5, 7, 6, 4, 2], [20, 30, 60, 80, 80, 70, 40, 30]) };
   let t = Date.now();
-  await writeFile("/tmp/wx-a.png", await renderWeatherCard({ info: a, dayLabel: "Сегодня · чт 10.12", nowHour: 10 }));
+  await writeFile("/tmp/wx-a.png", await renderWeatherCard({ info: a, dayLabel: "Сьогодні · чт 10.12", nowHour: 10 }));
   console.log("a", Date.now() - t, "мс"); t = Date.now();
   await writeFile("/tmp/wx-b.png", await renderWeatherCard({ info: b, dayLabel: "Сегодня · пт 11.12" }));
   console.log("b", Date.now() - t, "мс");

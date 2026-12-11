@@ -119,7 +119,7 @@ export async function resolveText(dtek: Dtek, city: string, street: string, hous
   const hk = matchHouse(house, houses);
   if (!hk) {
     const some = Object.keys(houses).sort((a, b) => a.length - b.length || a.localeCompare(b)).slice(0, 40).join(", ");
-    throw new AddressError(`Нет дома «${house}» на «${s}» (${c}). В базе есть: ${some}`);
+    throw new AddressError(`Немає будинку «${house}» на «${s}» (${c}). У базі є: ${some}`);
   }
   return { city: c, street: s, house: hk };
 }
@@ -132,7 +132,7 @@ export async function findStreet(dtek: Dtek, city: string, street: string): Prom
   let cities: string[] = [];
   if (explicit) {
     cities = bestMatch(city, keys, normCity);
-    if (!cities.length) throw new AddressError(`Не нашёл населённый пункт «${city}». Похожие: ${suggestions(city, keys, normCity)}`);
+    if (!cities.length) throw new AddressError(`Не знайшов населений пункт «${city}». Схожі: ${suggestions(city, keys, normCity)}`);
   } else {
     const words = street.split(" ");
     for (let k = Math.min(3, words.length - 1); k >= 1; k--) { // «Лиманка Перлинна 1а» — без запятых
@@ -152,15 +152,15 @@ export async function findStreet(dtek: Dtek, city: string, street: string): Prom
     const hits = keys.filter((c) => (cat[c] || []).some((s) => normStreet(s) === ns));
     if (hits.length === 1) found = [hits[0], cat[hits[0]].find((s) => normStreet(s) === ns)!];
     else if (hits.length > 1) {
-      throw new AddressError(`Улица «${street}» есть в нескольких местах: ${hits.slice(0, 8).join(", ")}. ` +
-        "Пришли с населённым пунктом, например: «Лиманка, Перлинна, 1а».");
+      throw new AddressError(`Вулиця «${street}» є в кількох місцях: ${hits.slice(0, 8).join(", ")}. ` +
+        "Надішли з населеним пунктом, наприклад: «Лиманка, Перлинна, 1а».");
     }
   }
   if (!found) {
     const where = cities[0] || DEFAULT_CITY;
     const sug = cat[where] ? suggestions(street, cat[where], normStreet) : "";
-    throw new AddressError(`Не нашёл улицу «${street}» в «${where}». ` + (sug ? `Похожие: ${sug}. ` : "") +
-      "Названия — как на сайте ДТЭК, по-украински.");
+    throw new AddressError(`Не знайшов вулицю «${street}» у «${where}». ` + (sug ? `Схожі: ${sug}. ` : "") +
+      "Назви — як на сайті ДТЕК, українською.");
   }
   return found;
 }

@@ -84,7 +84,7 @@ export function weatherElement({ info: x, dayLabel, nowHour }: WxCard): El {
     backgroundColor: C.bg, backgroundImage: "linear-gradient(160deg, #0f1a30 0%, #0b1220 55%, #0a0f1c 100%)" },
   box({ justifyContent: "space-between", alignItems: "center" },
     box({ flexDirection: "column" },
-      txt("ЕСТЬ СВЕТ? · ПОГОДА", { color: C.dim, fontSize: 20, fontWeight: 600, letterSpacing: 2 }),
+      txt("Є СВІТЛО? · ПОГОДА", { color: C.dim, fontSize: 20, fontWeight: 600, letterSpacing: 2 }),
       txt(x.name || "Погода", { color: C.text, fontSize: 60, fontWeight: 700, marginTop: 10 }),
       txt(dayLabel, { color: C.muted, fontSize: 30, marginTop: 4 })),
     icon(x.code, 170, false)),
@@ -94,14 +94,14 @@ export function weatherElement({ info: x, dayLabel, nowHour }: WxCard): El {
   box({ flexDirection: "column", background: C.panel, borderRadius: 28, padding: `26px ${INNER}px 22px`, marginTop: 22 },
     box({}, cols)),
   box({ flexWrap: "wrap", marginTop: 8 }, chips),
-  box({ justifyContent: "flex-end", marginTop: "auto" }, txt("Данные: Open-Meteo.com", { color: C.dim, fontSize: 20 })));
+  box({ justifyContent: "flex-end", marginTop: "auto" }, txt("Дані: Open-Meteo.com", { color: C.dim, fontSize: 20 })));
 }
 
 function wxChips(x: WxInfo): string[] {
   return [
-    x.wind != null ? `Ветер до ${Math.round(x.wind)} м/с${x.gusts ? `, порывы ${Math.round(x.gusts)}` : ""}` : "",
-    x.prob || x.rain ? `Осадки ${x.prob}%${x.rain ? ` · ${x.rain.toFixed(1).replace(".", ",")} мм` : ""}` : "Без осадков",
-    x.sunrise && x.sunset ? `Восход ${x.sunrise} · закат ${x.sunset}` : "",
+    x.wind != null ? `Вітер до ${Math.round(x.wind)} м/с${x.gusts ? `, пориви ${Math.round(x.gusts)}` : ""}` : "",
+    x.prob || x.rain ? `Опади ${x.prob}%${x.rain ? ` · ${x.rain.toFixed(1).replace(".", ",")} мм` : ""}` : "Без опадів",
+    x.sunrise && x.sunset ? `Схід ${x.sunrise} · захід ${x.sunset}` : "",
   ].filter(Boolean);
 }
 // чипы в одну строку или в две — по примерной ширине текста

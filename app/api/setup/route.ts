@@ -16,13 +16,13 @@ const text = (body: string, status = 200) =>
 // Открыть один раз в браузере: /api/setup?key=CRON_SECRET — подключает бота к Telegram и проверяет всё.
 export async function GET(req: Request) {
   const lines: string[] = [];
-  if (!TELEGRAM_TOKEN()) return text("❌ Нет переменной TELEGRAM_BOT_TOKEN (Vercel → Settings → Environment Variables), потом Redeploy.", 500);
-  if (!CRON_SECRET()) return text("❌ Нет переменной CRON_SECRET (любой длинный пароль), потом Redeploy.", 500);
-  if (!checkSecret(req)) return text("❌ Открой эту страницу так: /api/setup?key=ТВОЙ_CRON_SECRET", 401);
+  if (!TELEGRAM_TOKEN()) return text("❌ Немає змінної TELEGRAM_BOT_TOKEN (Vercel → Settings → Environment Variables), потім Redeploy.", 500);
+  if (!CRON_SECRET()) return text("❌ Немає змінної CRON_SECRET (будь-який довгий пароль), потім Redeploy.", 500);
+  if (!checkSecret(req)) return text("❌ Відкрий цю сторінку так: /api/setup?key=ТВІЙ_CRON_SECRET", 401);
   try {
     const store = getStore();
     await store.hset("meta", { setup_at: String(Date.now()) });
-    lines.push(`✅ База подключена (${store.kind})`);
+    lines.push(`✅ База підключена (${store.kind})`);
   } catch (e: any) {
     return text("❌ База: " + (e?.message || e), 500);
   }
@@ -35,7 +35,7 @@ export async function GET(req: Request) {
     // имя меняем, только если другое (у Telegram на это жёсткий лимит частоты)
     if ((await tg("getMyName"))?.name !== BOT_NAME) {
       await tg("setMyName", { name: BOT_NAME });
-      lines.push(`✅ Имя бота: ${BOT_NAME}`);
+      lines.push(`✅ Імʼя бота: ${BOT_NAME}`);
     }
     // аватарка: ставим, только если файл изменился (иначе у бота копились бы одинаковые фото)
     try {
@@ -45,7 +45,7 @@ export async function GET(req: Request) {
       if ((await store.hget("meta", "avatar")) !== ver) {
         await tgForm("setMyProfilePhoto", { photo: { type: "static", photo: "attach://avatar" } }, { avatar: av }, "image/jpeg");
         await store.hset("meta", { avatar: ver });
-        lines.push("✅ Аватарка бота поставлена");
+        lines.push("✅ Аватарку бота встановлено");
       }
     } catch (e: any) {
       lines.push("⚠️ Аватарка: " + (e?.message || e));
@@ -57,11 +57,11 @@ export async function GET(req: Request) {
   }
   try {
     const r: any = await tick({ force: true });
-    lines.push(r.error ? `⚠️ Сайт ДТЭК не ответил: ${r.error}` : r.source ? `✅ График ДТЭК получен (${r.source})` :
-      "✅ Проверка работает (график загрузится, когда кто-нибудь подпишется)");
+    lines.push(r.error ? `⚠️ Сайт ДТЕК не відповів: ${r.error}` : r.source ? `✅ Графік ДТЕК отримано (${r.source})` :
+      "✅ Перевірка працює (графік завантажиться, коли хтось підпишеться)");
   } catch (e: any) {
-    lines.push("⚠️ Проверка: " + (e?.message || e));
+    lines.push("⚠️ Перевірка: " + (e?.message || e));
   }
-  lines.push("", "Готово. Напиши боту /start и пришли адрес.");
+  lines.push("", "Готово. Напиши боту /start і надішли адресу.");
   return text(lines.join("\n"));
 }

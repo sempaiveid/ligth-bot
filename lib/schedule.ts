@@ -4,7 +4,7 @@ import { addDays, diffDays, hhmm, localToMs, parts, weekday } from "./time";
 const HOUR: Record<string, string> = {
   yes: "11", no: "00", first: "01", second: "10", maybe: "??", mfirst: "?1", msecond: "1?",
 };
-export const WD = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"];
+export const WD = ["пн", "вт", "ср", "чт", "пт", "сб", "нд"];
 
 export type Sched = Record<string, string>; // дата → 48 символов
 export type Interval = { s: number; e: number; k: string };
@@ -61,19 +61,19 @@ export const tIdx = (i: number) => `${String(Math.floor(i / 2)).padStart(2, "0")
 export function fmtDur(minutes: number): string {
   const total = Math.round(minutes);
   const h = Math.floor(total / 60), m = total % 60;
-  if (h && m === 30) return `${h},5 ч`;
-  if (h && m) return `${h} ч ${m} мин`;
-  return h ? `${h} ч` : `${m} мин`;
+  if (h && m === 30) return `${h},5 год`;
+  if (h && m) return `${h} год ${m} хв`;
+  return h ? `${h} год` : `${m} хв`;
 }
 
 export function dayTitle(d: string, todayDate: string): string {
-  const rel = ({ 0: "Сегодня", 1: "Завтра" } as Record<number, string>)[diffDays(d, todayDate)];
+  const rel = ({ 0: "Сьогодні", 1: "Завтра" } as Record<number, string>)[diffDays(d, todayDate)];
   const base = `${WD[weekday(d)]} ${d.slice(8, 10)}.${d.slice(5, 7)}`;
   return rel ? `${rel}, ${base}` : base;
 }
 
 export function relDay(d: string, todayDate: string): string {
-  const rel = ({ 0: "сегодня", 1: "завтра" } as Record<number, string>)[diffDays(d, todayDate)];
+  const rel = ({ 0: "сьогодні", 1: "завтра" } as Record<number, string>)[diffDays(d, todayDate)];
   return rel || `${WD[weekday(d)]} ${d.slice(8, 10)}.${d.slice(5, 7)}`;
 }
 
@@ -86,25 +86,25 @@ export function bar(slots: string): string {
   for (let h = 0; h < 24; h++) c.push(cell(slots[2 * h], slots[2 * h + 1]));
   return [0, 8, 16].map((h) => `<code>${String(h).padStart(2, "0")}</code> ${c.slice(h, h + 8).join("")}`).join("\n");
 }
-export const LEGEND = "<i>🟩 есть · 🟥 нет · 🟧 полчаса · 🟨 возможно</i>";
+export const LEGEND = "<i>🟩 є · 🟥 нема · 🟧 пів години · 🟨 можливо</i>";
 
 /** День списком отключений. withBar — ещё и квадратиками (когда к сообщению нет картинки). */
 export function fmtDay(slots: string | null | undefined, d: string, todayDate: string, title = true, withBar = true): string {
   const lines = title ? [`📅 <b>${dayTitle(d, todayDate)}</b>`] : [];
-  if (!slots) return [...lines, "⏳ ДТЭК ещё не опубликовал график"].join("\n");
+  if (!slots) return [...lines, "⏳ ДТЕК ще не опублікував графік"].join("\n");
   if (withBar) lines.push(bar(slots));
   const ivs = intervals(slots);
   const off = ivs.filter(([, , k]) => k === "0").reduce((a, [s, e]) => a + (e - s), 0) * 30;
-  if (!off) lines.push("🟢 Отключений нет");
+  if (!off) lines.push("🟢 Відключень немає");
   for (const [s, e, k] of ivs) {
-    lines.push(k === "0" ? `🔴 <b>${tIdx(s)}–${tIdx(e)}</b> · ${fmtDur((e - s) * 30)}` : `🟡 ${tIdx(s)}–${tIdx(e)} · возможно`);
+    lines.push(k === "0" ? `🔴 <b>${tIdx(s)}–${tIdx(e)}</b> · ${fmtDur((e - s) * 30)}` : `🟡 ${tIdx(s)}–${tIdx(e)} · можливо`);
   }
-  if (off) lines.push(`⏱ Без света ${fmtDur(off)} из 24 ч`);
+  if (off) lines.push(`⏱ Без світла ${fmtDur(off)} з 24 год`);
   return lines.join("\n");
 }
 
 export function shortDay(slots: string): string {
-  return intervals(slots).filter(([, , k]) => k === "0").map(([s, e]) => `${tIdx(s)}–${tIdx(e)}`).join(", ") || "без отключений";
+  return intervals(slots).filter(([, , k]) => k === "0").map(([s, e]) => `${tIdx(s)}–${tIdx(e)}`).join(", ") || "без відключень";
 }
 
 /** Интервалы с реальным временем, склеенные через полночь. */

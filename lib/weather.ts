@@ -3,14 +3,14 @@ import { normCity } from "./address";
 import type { Store } from "./store";
 
 const WMO: Record<number, [string, string]> = {
-  0: ["☀️", "ясно"], 1: ["🌤", "в основном ясно"], 2: ["⛅", "переменная облачность"], 3: ["☁️", "пасмурно"],
-  45: ["🌫", "туман"], 48: ["🌫", "туман с изморозью"], 51: ["🌦", "слабая морось"], 53: ["🌦", "морось"],
-  55: ["🌧", "сильная морось"], 56: ["🌧", "ледяная морось"], 57: ["🌧", "ледяная морось"],
-  61: ["🌦", "небольшой дождь"], 63: ["🌧", "дождь"], 65: ["🌧", "сильный дождь"], 66: ["🌧", "ледяной дождь"],
-  67: ["🌧", "сильный ледяной дождь"], 71: ["🌨", "небольшой снег"], 73: ["🌨", "снег"], 75: ["❄️", "сильный снег"],
-  77: ["🌨", "снежная крупа"], 80: ["🌦", "кратковременный дождь"], 81: ["🌧", "ливни"], 82: ["⛈", "сильные ливни"],
-  85: ["🌨", "снегопад"], 86: ["❄️", "сильный снегопад"], 95: ["⛈", "гроза"], 96: ["⛈", "гроза с градом"],
-  99: ["⛈", "сильная гроза с градом"],
+  0: ["☀️", "ясно"], 1: ["🌤", "переважно ясно"], 2: ["⛅", "мінлива хмарність"], 3: ["☁️", "хмарно"],
+  45: ["🌫", "туман"], 48: ["🌫", "туман з памороззю"], 51: ["🌦", "слабка мряка"], 53: ["🌦", "мряка"],
+  55: ["🌧", "сильна мряка"], 56: ["🌧", "крижана мряка"], 57: ["🌧", "крижана мряка"],
+  61: ["🌦", "невеликий дощ"], 63: ["🌧", "дощ"], 65: ["🌧", "сильний дощ"], 66: ["🌧", "крижаний дощ"],
+  67: ["🌧", "сильний крижаний дощ"], 71: ["🌨", "невеликий сніг"], 73: ["🌨", "сніг"], 75: ["❄️", "сильний сніг"],
+  77: ["🌨", "снігова крупа"], 80: ["🌦", "короткочасний дощ"], 81: ["🌧", "зливи"], 82: ["⛈", "сильні зливи"],
+  85: ["🌨", "снігопад"], 86: ["❄️", "сильний снігопад"], 95: ["⛈", "гроза"], 96: ["⛈", "гроза з градом"],
+  99: ["⛈", "сильна гроза з градом"],
 };
 const ODESA: [number, number, string] = [46.4825, 30.7233, "Одеса"];
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -112,14 +112,14 @@ export async function weatherText(store: Store, city: string, day: string, fromH
     x = await weatherInfo(store, city, day);
   } catch (e) {
     console.log("погода:", String(e));
-    return "🌡 Погоду получить не удалось.";
+    return "🌡 Погоду отримати не вдалося.";
   }
   const byHour = x.hours;
   const lines = [`${x.emoji} <b>Погода</b>${x.name ? ` · ${esc(x.name)}` : ""}: ${x.desc}`];
   if (x.tmin != null && x.tmax != null) {
-    const pts = ([["утром", 8], ["днём", 14], ["вечером", 20]] as const)
+    const pts = ([["зранку", 8], ["вдень", 14], ["увечері", 20]] as const)
       .filter(([, h]) => byHour[h]?.t != null).map(([n, h]) => `${n} ${temp(byHour[h].t!)}`);
-    lines.push(`🌡 от ${temp(x.tmin)} до ${temp(x.tmax)}${pts.length ? " · " + pts.join(", ") : ""}`);
+    lines.push(`🌡 від ${temp(x.tmin)} до ${temp(x.tmax)}${pts.length ? " · " + pts.join(", ") : ""}`);
   }
   const prob = x.prob, rain = x.rain;
   if (prob >= 30 || rain >= 0.5) {
@@ -132,12 +132,12 @@ export async function weatherText(store: Store, city: string, day: string, fromH
       spans.push(`${String(wet[i]).padStart(2, "0")}:00–${String(wet[j] + 1).padStart(2, "0")}:00`);
       i = j + 1;
     }
-    let txt = `☔ Осадки: вероятность ${prob}%`;
+    let txt = `☔ Опади: імовірність ${prob}%`;
     if (rain) txt += `, ${rain.toFixed(1).replace(".", ",")} мм`;
-    if (spans.length) txt += " · скорее всего " + spans.slice(0, 3).join(", ");
+    if (spans.length) txt += " · найімовірніше " + spans.slice(0, 3).join(", ");
     lines.push(txt);
   }
-  if (x.wind != null) lines.push(`💨 Ветер до ${Math.round(x.wind)} м/с` + (x.gusts ? `, порывы до ${Math.round(x.gusts)}` : ""));
+  if (x.wind != null) lines.push(`💨 Вітер до ${Math.round(x.wind)} м/с` + (x.gusts ? `, пориви до ${Math.round(x.gusts)}` : ""));
   if (x.sunrise && x.sunset) lines.push(`🌅 ${x.sunrise} · 🌇 ${x.sunset}`);
   return lines.join("\n");
 }
