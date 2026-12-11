@@ -51,7 +51,7 @@ export async function GET(req: Request) {
       lines.push("⚠️ Аватарка: " + (e?.message || e));
     }
     const me = await tg("getMe");
-    lines.push(`✅ Telegram: @${me.username} получает сообщения через https://${host}/api/telegram`);
+    lines.push(`✅ Telegram: @${me.username} отримує повідомлення через https://${host}/api/telegram`);
   } catch (e: any) {
     return text(lines.concat("❌ Telegram: " + (e?.message || e)).join("\n"), 500);
   }
