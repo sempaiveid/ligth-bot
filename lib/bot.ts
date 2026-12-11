@@ -7,7 +7,7 @@ import { AddressError, addrId, addrLabel, houseInfo, parseUserText, resolveText,
 import { resolveGeo, reverseGeocode } from "./geo";
 import { Dtek, SourceError } from "./dtek";
 import {
-  bar, dayTitle, fmtDay, fmtDur, fmtEnd, groupDays, horizonOf, intervals, isUnscheduled, LEGEND, relDay, Sched, shortDay,
+  bar, dayTitle, diffDay, fmtDay, offMinutes, fmtDur, fmtEnd, groupDays, horizonOf, intervals, isUnscheduled, LEGEND, relDay, Sched, shortDay,
   showGroup, tIdx, timeline,
 } from "./schedule";
 import { getStore, type Store } from "./store";
@@ -859,7 +859,10 @@ async function refreshAddresses(ctx: Ctx) {
 async function refreshSchedules(ctx: Ctx) {
   const st = ctx.st, fact = ctx.dtek.fact, td = today();
   const upd = String(fact.update || "").trim();
-  const updLine = upd ? `\n<i>ДТЕК оновив: ${esc(upd)}</i>` : "";
+  // «11.12.2026 11:52» → «о 11:52» (сегодня) или как есть
+  const updShort = upd.replace(/^(\d{2})\.(\d{2})\.(\d{4})\s+(\d{1,2}:\d{2})$/, (m, d, mo, y, hm) =>
+    `${y}-${mo}-${d}` === td ? `о ${hm}` : `${d}.${mo} о ${hm}`);
+  const updLine = upd ? `\n<i>ДТЕК оновив ${esc(updShort)}</i>` : "";
   const groups = usedGroups(st);
   for (const g of [...groups].sort()) {
     const fresh = groupDays(fact, g, td);
@@ -867,7 +870,9 @@ async function refreshSchedules(ctx: Ctx) {
       st.gsched[g] = fresh;
       await ctx.saveGroup(g);
       for (const [uid, info] of Object.entries(subscribers(st, g))) {
-        await ctx.put(uid, `sched:${g}`, `📬 <b>Графік черги ${showGroup(g)}</b>\n${groupLine(g, info.labels)}\n\n${scheduleBlock(st, g, td)}\n${LEGEND}`);
+        const photos = await cardsFor(st, uid, now(), g);
+        await ctx.put(uid, `sched:${g}`, `📬 <b>Графік черги ${showGroup(g)}</b>\n${groupLine(g, info.labels)}\n\n` +
+          `${scheduleBlock(st, g, td, !photos.length)}${photos.length ? "" : `\n${LEGEND}`}`, { photos });
       }
       continue;
     }
@@ -878,10 +883,24 @@ async function refreshSchedules(ctx: Ctx) {
       sched[d] = slots;
       if (old === slots) continue;
       dirty = true;
-      const head = old == null ? (d === addDays(td, 1) ? "📬 <b>Вийшов графік на завтра</b>" : "📬 <b>Новий графік</b>") : "🔄 <b>ДТЕК змінив графік</b>";
-      const tail = old == null ? "" : `\n<i>було: ${shortDay(old)}</i>`;
+      const when = relDay(d, td); // «сьогодні» / «завтра» / «пн 14.12»
+      const head = old == null
+        ? `📬 <b>Вийшов графік на ${when === "завтра" ? "завтра" : when}</b>`
+        : `🔄 <b>ДТЕК змінив графік на ${when}</b>`;
+      // что именно поменялось — первым делом
+      let what = "";
+      if (old != null) {
+        const ch = diffDay(old, slots);
+        const was = offMinutes(old), now_ = offMinutes(slots);
+        what = (ch.length ? ch.join("\n") : "✏️ Змінилися лише години «можливо»") +
+          (was !== now_ ? `\n⏱ Без світла: було ${was ? fmtDur(was) : "0"} → стало <b>${now_ ? fmtDur(now_) : "0"}</b>` : "") + "\n\n";
+      }
       for (const [uid, info] of Object.entries(subscribers(st, g))) {
-        await ctx.put(uid, `sched:${g}`, `${head}\n${groupLine(g, info.labels)}\n\n${dayBlock(slots, d, td, true)}${tail}${updLine}`);
+        const photos = await cardsFor(st, uid, now(), g);
+        const body = old != null
+          ? `${what}<b>Тепер:</b>\n${photos.length ? "" : bar(slots) + "\n"}${dayQuote(slots)}`
+          : dayBlock(slots, d, td, !photos.length);
+        await ctx.put(uid, `sched:${g}`, `${head}\n${groupLine(g, info.labels)}\n\n${body}${updLine}`, { photos });
       }
     }
     for (const d of Object.keys(sched)) if (diffDays(d, td) < -1) { delete sched[d]; dirty = true; }
@@ -1044,6 +1063,7 @@ export async function handleWebhook(update: any, store: Store = getStore()) {
     if (update?.callback_query) await handleCallback(ctx, update.callback_query);
     else if (update?.message) await handleMessage(ctx, update.message);
     await ctx.flushIncoming();
+    await sendDue(ctx, now()); // дубликатов не будет: каждое событие «застолблено» в базе
   } finally {
     await ctx.dtek.close();
   }

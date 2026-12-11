@@ -140,3 +140,27 @@ export function horizonOf(sched: Sched): number {
   const days = Object.keys(sched || {}).sort();
   return days.length ? localToMs(addDays(days[days.length - 1], 1)) : 0;
 }
+
+/** Что поменялось в отключениях дня — по-людски: новые, отменённые, сдвинутые. */
+export function diffDay(oldSlots: string, newSlots: string): string[] {
+  const offs = (x: string) => intervals(x).filter(([, , k]) => k === "0").map(([a, b]) => [a, b] as [number, number]);
+  const O = offs(oldSlots), N = offs(newSlots);
+  const span = ([a, b]: [number, number]) => `${tIdx(a)}–${tIdx(b)}`;
+  const overlap = (x: [number, number], y: [number, number]) => x[0] < y[1] && y[0] < x[1];
+  const lines: [number, string][] = [];
+  const touched = new Set<number>();
+  for (const n of N) {
+    const hits = O.map((o, i) => [o, i] as const).filter(([o]) => overlap(o, n));
+    hits.forEach(([, i]) => touched.add(i));
+    if (!hits.length) lines.push([n[0], `🆕 Нове відключення <b>${span(n)}</b>`]);
+    else if (!(hits.length === 1 && hits[0][0][0] === n[0] && hits[0][0][1] === n[1])) {
+      lines.push([n[0], `✏️ ${hits.map(([o]) => span(o)).join(", ")} → <b>${span(n)}</b>`]);
+    }
+  }
+  O.forEach((o, i) => { if (!touched.has(i)) lines.push([o[0], `✅ Скасували відключення ${span(o)}`]); });
+  return lines.sort((a, b) => a[0] - b[0]).map(([, l]) => l);
+}
+
+/** Сколько минут без света за день. */
+export const offMinutes = (slots: string) =>
+  intervals(slots).filter(([, , k]) => k === "0").reduce((a, [s, e]) => a + (e - s), 0) * 30;

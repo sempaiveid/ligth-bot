@@ -167,17 +167,29 @@ const main = async () => {
   show("изменение 5.1", m);
   const changed = new Set(m.filter((x) => x.text.includes("ДТЕК змінив графік")).map((x) => x.uid));
   assert.deepEqual([...changed].sort(), ["111", "222", "444"]);
-  assert.ok(to(m, 444)[0].includes("🔌 Черга <b>5.1</b>") && to(m, 444)[0].includes("було: 10:30–14:30, 21:00–24:00"));
+  const ch444 = m.find((x) => x.uid === "444")!;
+  assert.ok(ch444.text.includes("🔌 Черга <b>5.1</b>") && ch444.text.includes("🆕 Нове відключення <b>19:00–20:00</b>") &&
+    ch444.text.includes("було 7 год → стало <b>8 год</b>") && ch444.photos === 1, ch444.text);
+  { // что поменялось — словами
+    const { diffDay } = await import("../lib/schedule");
+    const mk = (off: [number, number][]) => { const a = Array(48).fill("1"); for (const [x, y] of off) for (let i = x * 2; i < y * 2; i++) a[i] = "0"; return a.join(""); };
+    assert.deepEqual(diffDay(mk([[6.5, 8.5], [10, 12], [15, 19]]), mk([[6.5, 8.5], [10, 12], [16, 19]])), ["✏️ 15:00–19:00 → <b>16:00–19:00</b>"]);
+    assert.deepEqual(diffDay(mk([[10, 12], [15, 19]]), mk([[15, 19]])), ["✅ Скасували відключення 10:00–12:00"]);
+    assert.deepEqual(diffDay(mk([[15, 19]]), mk([[8, 10], [15, 19]])), ["🆕 Нове відключення <b>08:00–10:00</b>"]);
+  }
 
   // 5. Повторный tick — тишина; блокировка — второй параллельный не идёт
   at(D, 13, 5); m = await tick({ force: true }); assert.equal(m.length, 0, JSON.stringify(m));
   await store.lock("tick", 10); assert.equal((await bot.tick({ store })).skipped !== undefined, true); await store.unlock("tick");
 
-  // 6. Світло увімкнули 14:30 (tick пришёл в 14:41 из-за разброса Vercel)
-  at(D, 14, 41); m = await tick();
+  // 6. Світло увімкнули 14:30. Плановой проверки ещё не было, но 444 нажал кнопку в 14:32 —
+  // уведомление уходит всем сразу; проверка в 14:41 его не повторяет
+  at(D, 14, 32); m = await say(444, "📊 Зараз");
   show("свет включили", m);
   assert.deepEqual([...new Set(m.filter((x) => x.text.includes("Світло увімкнули")).map((x) => x.uid))].sort(), ["111", "222", "444"]);
   assert.ok(to(m, 111).some((t) => t.includes("Світло увімкнули</b> · 14:30") && t.includes("Наступне: <b>сьогодні 19:00–20:00</b>")));
+  at(D, 14, 41); m = await tick();
+  assert.equal(m.filter((x) => x.text.includes("Світло увімкнули")).length, 0, "второй раз не шлём");
 
   // 7. Напоминание с запасом: отключение 19:00, tick в 17:40 → «через 1 ч 20 мин»; второй раз не шлёт
   at(D, 17, 40); m = await tick();
