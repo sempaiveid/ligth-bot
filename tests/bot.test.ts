@@ -430,6 +430,38 @@ const main = async () => {
   at(D2, 10, 35); m = await tick();
   assert.ok(!m.some((x) => x.text.includes("скасовано")), "обычная запись ушла — это не авария, сообщать нечего");
 
+  // 27. Кнопка «🔍 Нема світла? Перевірити ДТЕК»: сразу на сайт
+  const CHECK = "🔍 Нема світла? Перевірити ДТЕК";
+  W.fact.data[ts(D2)] = { ...(W.fact.data[ts(D2)] || {}), "GPV5.1": hours([16, 17, 18]) };
+  at(D2, 10, 50); W.pages = 0;
+  m = await say(2020, CHECK);
+  assert.equal(W.pages, 1, "кнопка идёт на сайт");
+  let rep = m.filter((x) => x.uid === "2020").pop()!;
+  assert.ok(rep.text.includes("Перевірив сайт ДТЕК") && JSON.stringify(rep.markup).includes('"check"'), rep.text);
+  assert.ok(m.some((x) => x.uid === "2020" && x.text.includes("Дивлюся на сайті ДТЕК")), "сначала «дивлюся…»");
+  m = await say(2020, CHECK); // сразу ещё раз — сайт не дёргаем, всё и так свежее
+  assert.equal(W.pages, 1);
+  rep = m.filter((x) => x.uid === "2020").pop()!;
+  assert.ok(rep.text.includes("✅ Графік не змінився") && rep.text.includes("Аварій за адресою ДТЕК не показує"), rep.text);
+  show("кнопка: без изменений", [rep]);
+  // график поменялся — сообщение «що змінилося» и ответ «графік змінився»
+  W.fact.data[ts(D2)]["GPV5.1"] = hours([15, 16, 17, 18]); W.fact.update = "10.12.2026 10:58";
+  at(D2, 11, 0); m = await say(2020, CHECK);
+  assert.ok(m.some((x) => x.uid === "2020" && x.text.includes("ДТЕК змінив графік на сьогодні") && x.text.includes("✏️ 15:00–18:00 → <b>14:00–18:00</b>")),
+    JSON.stringify(m.map((x) => x.text.slice(0, 80))));
+  rep = m.filter((x) => x.uid === "2020").pop()!;
+  assert.ok(rep.text.includes("🔄 <b>Графік змінився</b>"), rep.text);
+  // авария по дому — видно сразу
+  HOUSES["с. Лиманка|вул. Перлинна"]["1/А"] = { sub_type: "Аварійні ремонтні роботи", start_date: "11:01 10.12.2026", end_date: "15:00 10.12.2026", sub_type_reason: ["GPV5.1"] };
+  at(D2, 11, 5); m = await say(2020, CHECK);
+  rep = m.filter((x) => x.uid === "2020").pop()!;
+  assert.ok(rep.text.includes("⚠️ Аварійне відключення: Аварійні ремонтні роботи, орієнтовно до 10.12 о 15:00"), rep.text);
+  show("кнопка: авария", [rep]);
+  HOUSES["с. Лиманка|вул. Перлинна"]["1/А"] = { sub_type_reason: ["GPV5.1"] };
+  // кнопка «🔍 Перевірити на сайті ДТЕК» под «Зараз»
+  m = await say(2020, "📊 Зараз");
+  assert.ok(JSON.stringify(m[0].markup).includes('"check"'), "под «Зараз» — кнопка проверки");
+
   // старые русские кнопки (клавиатура ещё не обновилась) продолжают работать
   m = await say(2020, "📊 Сейчас");
   assert.ok(m[0].text.includes("Що зараз"), m[0].text);

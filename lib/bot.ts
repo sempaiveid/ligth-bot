@@ -161,7 +161,7 @@ const inWords = (ms: number) => (ms < 60000 ? "менше хвилини" : fmtD
 // ================================================================ кнопки
 
 const BTN = { today: "💡 Сьогодні", tomorrow: "📅 Завтра", now: "📊 Зараз", weather: "🌤 Погода", my: "🏠 Мої адреси", settings: "⚙️ Налаштування",
-  loc: "📍 Знайти за геолокацією", pick: "🔢 Обрати чергу", cancel: "↩️ Скасувати" };
+  loc: "📍 Знайти за геолокацією", pick: "🔢 Обрати чергу", cancel: "↩️ Скасувати", check: "🔍 Нема світла? Перевірити ДТЕК" };
 /** Клавиатура выбора дома: геолокация (только с телефона), очередь, отмена. */
 const chooseKb = (cancel: boolean) => ({
   keyboard: [[{ text: BTN.loc, request_location: true }], [{ text: BTN.pick }], ...(cancel ? [[{ text: BTN.cancel }]] : [])],
@@ -171,7 +171,7 @@ const chooseKb = (cancel: boolean) => ({
 const choosing = (u?: User) => !u?.subs?.length || !!u?.replace || !!u?.adding;
 const MAIN_KB = {
   keyboard: [[{ text: BTN.today }, { text: BTN.tomorrow }], [{ text: BTN.now }, { text: BTN.weather }],
-    [{ text: BTN.my }, { text: BTN.settings }]],
+    [{ text: BTN.my }, { text: BTN.settings }], [{ text: BTN.check }]],
   resize_keyboard: true, is_persistent: true, input_field_placeholder: "Адреса або черга, наприклад 5.1",
 };
 const inline = (rows: { text: string; data: string }[][]) =>
@@ -594,7 +594,8 @@ function intent(text: string): string {
   const byBtn: Record<string, string> = {
     [BTN.today.toLowerCase()]: "/today", [BTN.tomorrow.toLowerCase()]: "/tomorrow", [BTN.now.toLowerCase()]: "/status",
     [BTN.weather.toLowerCase()]: "/weather", [BTN.my.toLowerCase()]: "/my", [BTN.settings.toLowerCase()]: "/settings",
-    [BTN.pick.toLowerCase()]: "/pick", [BTN.cancel.toLowerCase()]: "/cancel",
+    [BTN.pick.toLowerCase()]: "/pick", [BTN.cancel.toLowerCase()]: "/cancel", [BTN.check.toLowerCase()]: "/check",
+    "нема світла": "/check", "перевірити": "/check", "перевірити дтек": "/check",
     // те же кнопки словами и старые русские кнопки — у кого клавиатура ещё не обновилась
     "сьогодні": "/today", "сегодня": "/today", "завтра": "/tomorrow", "погода": "/weather", "статус": "/status",
     "зараз": "/status", "сейчас": "/status", "налаштування": "/settings", "настройки": "/settings",
@@ -632,7 +633,7 @@ async function handleMessage(ctx: Ctx, msg: any) {
     delete u.geoStreet;
     await ctx.saveUser(uid);
   }
-  const needsSubs = ["/today", "/tomorrow", "/status", "/morning"].includes(cmd);
+  const needsSubs = ["/today", "/tomorrow", "/status", "/morning", "/check"].includes(cmd);
   if (needsSubs && !u.subs.length) {
     if (!ctx.prompted.has(uid)) { await ctx.put(uid, "screen", "У тебе поки немає адрес.\n\n" + howTo(true)); ctx.prompted.add(uid); }
     return;
@@ -675,7 +676,9 @@ async function handleMessage(ctx: Ctx, msg: any) {
       const photos = await cardsFor(st, uid, t);
       return void (await ctx.put(uid, "screen", dayText(st, uid, addDays(td, sel), td, !photos.length), { markup: dayKb(sel), photos }));
     }
-    case cmd === "/status": return void (await ctx.put(uid, "screen", statusText(st, uid, t)));
+    case cmd === "/status":
+      return void (await ctx.put(uid, "screen", statusText(st, uid, t), { markup: inline([[{ text: "🔍 Перевірити на сайті ДТЕК", data: "check" }]]) }));
+    case cmd === "/check": return void (await checkNow(ctx, uid));
     case cmd === "/weather": {
       const [text, photos] = await Promise.all([weatherText(ctx.store, userCity(st, uid), td, parts(t).h), weatherCards(st, ctx.store, uid, t)]);
       return void (await ctx.put(uid, "screen", text, { photos }));
@@ -700,7 +703,7 @@ async function handleCallback(ctx: Ctx, cq: any) {
   const edit = (text: string, markup?: any) =>
     tgSoft("editMessageText", { chat_id: chatId, message_id: mid, text, parse_mode: "HTML",
       link_preview_options: { is_disabled: true }, ...(markup ? { reply_markup: markup } : {}) });
-  let toast = "";
+  let toast = "", answered = false;
   const u = st.users[uid];
   if (!u) {
     await tgSoft("answerCallbackQuery", { callback_query_id: cq.id, text: "Натисни /start" });
@@ -724,6 +727,11 @@ async function handleCallback(ctx: Ctx, cq: any) {
     await ctx.put(uid, "screen", "🔢 <b>Обери свою чергу</b>\n<i>Її можна дізнатися на сайті ДТЕК або просто надіслати мені адресу.</i>", { markup: queueKb() });
   } else if (data.startsWith("q:")) {
     await addSubscription(ctx, uid, data.slice(2));
+  } else if (data === "check") {
+    // ответить на нажатие сразу — проверка займёт 10–20 секунд
+    await tgSoft("answerCallbackQuery", { callback_query_id: cq.id, text: "Дивлюся на сайті ДТЕК…" });
+    answered = true;
+    await checkNow(ctx, uid);
   } else if (data === "add") {
     // внизу — геолокация / очередь / отмена; дальше — адрес текстом или кнопкой
     if (u.subs.length >= MAX_SUBS) toast = `Можна до ${MAX_SUBS} адрес — спершу видали зайву`;
@@ -782,7 +790,7 @@ async function handleCallback(ctx: Ctx, cq: any) {
     toast = "Зберіг ✅";
     await edit(settingsText(u), settingsKb(u));
   }
-  await tgSoft("answerCallbackQuery", { callback_query_id: cq.id, ...(toast ? { text: toast } : {}) });
+  if (!answered) await tgSoft("answerCallbackQuery", { callback_query_id: cq.id, ...(toast ? { text: toast } : {}) });
 }
 
 // ================================================================ изменения на сайте → уведомления
@@ -856,13 +864,15 @@ async function refreshAddresses(ctx: Ctx) {
   if (gone.length) { await ctx.store.hdel("addrs", ...gone); gone.forEach((k) => delete st.addrs[k]); }
 }
 
+/** «11.12.2026 11:52» → «о 11:52» (сегодня) или «10.12 о 23:45». */
+const updWhen = (upd: string, td: string) => upd.replace(/^(\d{2})\.(\d{2})\.(\d{4})\s+(\d{1,2}:\d{2})$/, (m, d, mo, y, hm) =>
+  `${y}-${mo}-${d}` === td ? `о ${hm}` : `${d}.${mo} о ${hm}`);
+
 async function refreshSchedules(ctx: Ctx) {
   const st = ctx.st, fact = ctx.dtek.fact, td = today();
   const upd = String(fact.update || "").trim();
   // «11.12.2026 11:52» → «о 11:52» (сегодня) или как есть
-  const updShort = upd.replace(/^(\d{2})\.(\d{2})\.(\d{4})\s+(\d{1,2}:\d{2})$/, (m, d, mo, y, hm) =>
-    `${y}-${mo}-${d}` === td ? `о ${hm}` : `${d}.${mo} о ${hm}`);
-  const updLine = upd ? `\n<i>ДТЕК оновив ${esc(updShort)}</i>` : "";
+  const updLine = upd ? `\n<i>ДТЕК оновив ${esc(updWhen(upd, td))}</i>` : "";
   const groups = usedGroups(st);
   for (const g of [...groups].sort()) {
     const fresh = groupDays(fact, g, td);
@@ -984,6 +994,86 @@ async function sendDue(ctx: Ctx, t: number) {
   if (old.length) await ctx.store.hdel("sent", ...old);
 }
 
+/** Сходить на сайт ДТЕК и обновить всё: график очередей, аварии по адресам, отложенные адреса. */
+async function refreshFromSite(ctx: Ctx, t: number): Promise<boolean> {
+  const st = ctx.st, store = ctx.store;
+  if (await ctx.dtek.ready()) {
+    const fail = Number(st.meta.fail || 0);
+    if (fail >= FAIL_ALERT_AFTER) await ctx.owner("✅ Знову отримую графік ДТЕК.");
+    const meta = { fail: "0", fact_at: String(t), last_update: String(ctx.dtek.fact.update || ""), last_source: ctx.dtek.name };
+    Object.assign(st.meta, meta);
+    await store.hset("meta", meta);
+    if ("fact" in st.meta) { await store.hdel("meta", "fact"); delete st.meta.fact; } // старый формат: весь график целиком
+    await refreshAddresses(ctx);
+    await refreshSchedules(ctx);
+    if ((await ctx.dtek.streetsAge()) > 86400e3) {
+      try { await ctx.dtek.streets(true); } catch (e: any) { console.log("справочник улиц:", String(e?.message || e)); }
+    }
+    await retryPending(ctx);
+    return true;
+  }
+  const fail = Number(st.meta.fail || 0) + 1;
+  st.meta.fail = String(fail);
+  await store.hset("meta", { fail: String(fail), last_err: ctx.dtek.err.slice(0, 500) });
+  if (fail === FAIL_ALERT_AFTER) {
+    await ctx.owner(`⚠️ <b>Не вдається отримати графік із сайту ДТЕК</b> (вже ${fail} перевірок поспіль).\n` +
+      "Нагадування йдуть за останнім відомим графіком. Перевір вручну: dtek-oem.com.ua/ua/shutdowns\n" +
+      `<i>${esc(ctx.dtek.err).slice(0, 300)}</i>`);
+  }
+  return false;
+}
+
+/** Кнопка «🔍 Нема світла? Перевірити ДТЕК»: сразу на сайт — не поменялся ли график, нет ли аварии по адресу. */
+async function checkNow(ctx: Ctx, uid: string) {
+  await ctx.put(uid, "temp", "🔍 Дивлюся на сайті ДТЕК… Це займає 10–20 секунд.");
+  // плановая проверка может идти прямо сейчас — подождать её (она и так всё обновит)
+  let locked = false;
+  for (let i = 0; i < 16 && !(locked = await ctx.store.lock("tick", 240)); i++) await new Promise((r) => setTimeout(r, 1500));
+  if (!locked) {
+    await ctx.put(uid, "screen", "⏳ Саме йде перевірка сайту ДТЕК — натисни ще раз за хвилину.");
+    return void (await ctx.clear(uid, "temp"));
+  }
+  const before: Record<string, string> = {};
+  let ok = true;
+  try {
+    Object.assign(ctx.st, await loadState(ctx.store)); // после ожидания — свежие данные из базы
+    const t = now();
+    for (const g of Object.keys(userGroups(ctx.st, uid))) before[g] = JSON.stringify(ctx.st.gsched[g] || {});
+    const recent = !!ctx.st.meta.fact_at && t - Number(ctx.st.meta.fact_at) < 2 * 60000; // только что смотрели — не дёргаем сайт
+    if (!recent) ok = await refreshFromSite(ctx, t);
+    await ctx.store.hset("meta", { last_tick: String(t) });
+  } finally {
+    await ctx.store.unlock("tick");
+  }
+  const st = ctx.st, t = now(), td = today(t);
+  const ug = Object.entries(userGroups(st, uid));
+  const lines = [`🔍 <b>Перевірив сайт ДТЕК</b> · ${hhmm(t)}`];
+  if (!ok) {
+    lines.push(`😕 Сайт ДТЕК зараз не відповідає. Показую графік з останньої перевірки` +
+      (st.meta.fact_at ? ` (${hhmm(+st.meta.fact_at)})` : "") + ".");
+  } else if (ug.some(([g]) => before[g] !== JSON.stringify(st.gsched[g] || {}))) {
+    lines.push("🔄 <b>Графік змінився</b> — що саме, написав вище ☝️");
+  } else {
+    lines.push("✅ Графік не змінився" + (st.meta.last_update ? ` · ДТЕК оновлював його ${esc(updWhen(st.meta.last_update, td))}` : ""));
+  }
+  for (const [g, info] of ug) {
+    lines.push("", groupLine(g, info.labels));
+    const cur = currentOff(st, g, t);
+    lines.push(cur ? `🔴 За графіком зараз відключення до <b>${fmtEnd(cur.e, td)}</b> — світла й не має бути`
+      : "🟢 За графіком світло зараз <b>має бути</b>");
+    let em = false;
+    for (const aid of info.addrs) if (homeUnscheduled(st.addrs[aid])) { lines.push(emLine(st.addrs[aid])); em = true; }
+    if (info.addrs.length && !em) lines.push("✅ Аварій за адресою ДТЕК не показує");
+    if (!cur && !em) {
+      lines.push("<i>Якщо світла все одно немає — найімовірніше, аварія, яку ДТЕК ще не вніс на сайт. " +
+        "Я перевіряю сайт кожні 15 хвилин і напишу, щойно вона з'явиться.</i>");
+    }
+  }
+  if (!ug.some(([, info]) => info.addrs.length)) lines.push("", "<i>Аварії ДТЕК показує за адресою — додай адресу будинку, а не лише чергу.</i>");
+  await ctx.put(uid, "screen", lines.join("\n"), { markup: inline([[{ text: "🔄 Перевірити ще раз", data: "check" }]]) });
+  await ctx.clear(uid, "temp");
+}
+
 // ================================================================ точки входа
 
 /** Периодическая проверка: график ДТЭК, адреса, напоминания, «свет включили», утренняя сводка. */
@@ -998,31 +1088,8 @@ export async function tick(opts: { force?: boolean; morningNow?: boolean; store?
     await store.hset("meta", { last_tick: String(t) });
     const stale = !st.meta.fact_at || t - Number(st.meta.fact_at) >= REFRESH_MIN * 60000;
     if ((Object.keys(st.users).length && stale) || opts.force) {
-      if (await ctx.dtek.ready()) {
-        const fail = Number(st.meta.fail || 0);
-        if (fail >= FAIL_ALERT_AFTER) await ctx.owner("✅ Знову отримую графік ДТЕК.");
-        const meta = { fail: "0", fact_at: String(t), last_update: String(ctx.dtek.fact.update || ""), last_source: ctx.dtek.name };
-        Object.assign(st.meta, meta);
-        await store.hset("meta", meta);
-        if ("fact" in st.meta) { await store.hdel("meta", "fact"); delete st.meta.fact; } // старый формат: весь график целиком
-        await refreshAddresses(ctx);
-        await refreshSchedules(ctx);
-        if ((await ctx.dtek.streetsAge()) > 86400e3) {
-          try { await ctx.dtek.streets(true); } catch (e: any) { console.log("справочник улиц:", String(e?.message || e)); }
-        }
-        await retryPending(ctx);
-        report.source = ctx.dtek.name;
-      } else {
-        const fail = Number(st.meta.fail || 0) + 1;
-        st.meta.fail = String(fail);
-        await store.hset("meta", { fail: String(fail), last_err: ctx.dtek.err.slice(0, 500) });
-        if (fail === FAIL_ALERT_AFTER) {
-          await ctx.owner(`⚠️ <b>Не вдається отримати графік із сайту ДТЕК</b> (вже ${fail} перевірок поспіль).\n` +
-            "Нагадування йдуть за останнім відомим графіком. Перевір вручну: dtek-oem.com.ua/ua/shutdowns\n" +
-            `<i>${esc(ctx.dtek.err).slice(0, 300)}</i>`);
-        }
-        report.error = ctx.dtek.err;
-      }
+      if (await refreshFromSite(ctx, t)) report.source = ctx.dtek.name;
+      else report.error = ctx.dtek.err;
     }
     if (opts.morningNow) {
       for (const [uid, u] of Object.entries(st.users)) if (u.subs?.length) {
@@ -1033,7 +1100,7 @@ export async function tick(opts: { force?: boolean; morningNow?: boolean; store?
     // интерфейс обновился (язык, кнопки) — один раз прислать всем новую клавиатуру
     if (st.meta.ui !== UI_VERSION) {
       for (const [uid, u] of Object.entries(st.users)) if (u.subs?.length) {
-        await ctx.put(uid, "kb", "🇺🇦 Тепер я розмовляю українською. Кнопки внизу оновив 👇", { markup: MAIN_KB, quiet: true });
+        await ctx.put(uid, "kb", UI_NEWS, { markup: MAIN_KB, quiet: true });
       }
       st.meta.ui = UI_VERSION;
       await store.hset("meta", { ui: UI_VERSION });
@@ -1089,6 +1156,7 @@ export const BOT_COMMANDS = [
   { command: "today", description: "💡 Графік на сьогодні" },
   { command: "tomorrow", description: "📅 Графік на завтра" },
   { command: "status", description: "📊 Що зараз зі світлом" },
+  { command: "check", description: "🔍 Нема світла? Перевірити сайт ДТЕК зараз" },
   { command: "weather", description: "🌤 Погода на сьогодні" },
   { command: "my", description: "🏠 Мої адреси" },
   { command: "settings", description: "⚙️ Налаштування сповіщень" },
@@ -1096,7 +1164,9 @@ export const BOT_COMMANDS = [
   { command: "stop", description: "Відписатися від усього" },
 ];
 /** Версия интерфейса: сменилась — всем подписчикам один раз уходит новая клавиатура. */
-const UI_VERSION = "uk1";
+const UI_VERSION = "uk2";
+const UI_NEWS = "🆕 Внизу нова кнопка <b>«🔍 Нема світла? Перевірити ДТЕК»</b>: натиснеш — я одразу гляну на сайт ДТЕК, " +
+  "чи не змінився графік і чи немає аварії за твоєю адресою.";
 
 /** Имя бота в Telegram (вверху чата и в списке чатов). Ник (@…) меняется только в @BotFather. */
 export const BOT_NAME = "Є світло? 💡";
