@@ -58,8 +58,9 @@ export async function GET(req: Request) {
           gpv: around(/GPV\d/g, 3),
           fact: around(/[^a-z]fact[^a-z]/gi, 4),
           scripts: [...html.matchAll(/<script[^>]*src="([^"]+)"/g)].map((m) => m[1]).filter((x) => !/google|facebook|gtm|analytics/i.test(x)).slice(0, 30),
-          net: d.debug.net,
-          scan: await d.debugScan().catch((e: any) => String(e)),
+          iframes: [...html.matchAll(/<iframe[^>]*src="([^"]+)"/g)].map((m) => m[1]).slice(0, 10),
+          inline: [...html.matchAll(/<script(?![^>]*src=)[^>]*>([\s\S]*?)<\/script>/g)].map((m) => m[1].trim().replace(/\s+/g, " ").slice(0, 140)).filter(Boolean).slice(0, 30),
+          words: around(/черг|графік|Графік|discon|Введіть|адрес[уи]/g, 12, 120),
         };
       }
       if (ok && q.has("streets")) {
