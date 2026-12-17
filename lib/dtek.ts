@@ -122,8 +122,29 @@ export class Dtek {
     try { await this.store.hset("dtek", { [field]: JSON.stringify({ at: Date.now(), data }) }); } catch (e) { console.log("кэш ДТЭК:", String(e)); }
   }
 
+  /** Для диагностики: что есть в окне страницы и в её скриптах про график. */
+  async debugScan(): Promise<any> {
+    if (!this.page) return null;
+    return this.page.evaluate(`(async () => {
+      const keys = Object.keys(window).filter((k) => /discon|schedul|shutdown|fact|graph|preset|gpv/i.test(k));
+      const out = { keys, scripts: {} };
+      for (const src of ["/dist/js/main.min.js", "/dist/js/libs.js"]) {
+        try {
+          const t = await (await fetch(src)).text();
+          const hits = [];
+          for (const re of [/DisconSchedule/g, /getHomeNum/g, /getStreets/g, /method[=:]\s*["']?get[A-Za-z]+/g, /fact/g, /GPV/g]) {
+            let m; let n = 0;
+            while ((m = re.exec(t)) && n < 3) { hits.push(t.slice(Math.max(0, m.index - 120), m.index + 160)); n++; }
+          }
+          out.scripts[src] = { size: t.length, hits };
+        } catch (e) { out.scripts[src] = String(e); }
+      }
+      return out;
+    })()`);
+  }
+
   /** Что отдал сайт в последний раз (для /api/check). */
-  debug: { http?: string; browser?: string; html?: string } = {};
+  debug: { http?: string; browser?: string; html?: string; net?: string[] } = {};
 
   async ready(): Promise<boolean> {
     if (!this.tried) {
@@ -173,6 +194,17 @@ export class Dtek {
     this.page = await this.browser.newPage();
     await this.page.setUserAgent(UA);
     await this.page.setExtraHTTPHeaders({ "Accept-Language": "uk-UA,uk;q=0.9" });
+    // какие запросы делает страница (xhr/fetch) — чтобы видеть, откуда берётся график
+    const net: string[] = (this.debug.net = []);
+    this.page.on("request", (r: any) => {
+      if (["xhr", "fetch"].includes(r.resourceType()) && net.length < 40) net.push(`→ ${r.method()} ${r.url()} ${String(r.postData() || "").slice(0, 200)}`);
+    });
+    this.page.on("response", async (r: any) => {
+      try {
+        if (!["xhr", "fetch"].includes(r.request().resourceType()) || net.length >= 40) return;
+        net.push(`← ${r.status()} ${r.url()} ${(await r.text()).slice(0, 400)}`);
+      } catch { /* тело недоступно */ }
+    });
     await this.page.goto(BASE + "/ua/shutdowns", { waitUntil: "domcontentloaded", timeout: 60000 });
     let fact: any = null, html = "";
     for (let i = 0; i < 25; i++) { // ждём, пока пройдёт проверка «вы не бот»

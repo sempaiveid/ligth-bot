@@ -58,7 +58,8 @@ export async function GET(req: Request) {
           gpv: around(/GPV\d/g, 3),
           fact: around(/[^a-z]fact[^a-z]/gi, 4),
           scripts: [...html.matchAll(/<script[^>]*src="([^"]+)"/g)].map((m) => m[1]).filter((x) => !/google|facebook|gtm|analytics/i.test(x)).slice(0, 30),
-          ajax: around(/ajax|getSchedule|shutdown|discon/gi, 8, 100),
+          net: d.debug.net,
+          scan: await d.debugScan().catch((e: any) => String(e)),
         };
       }
       if (ok && q.has("streets")) {
