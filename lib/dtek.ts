@@ -184,6 +184,8 @@ export class Dtek {
         fact = null;
       }
       if (fact?.data) break;
+      // жёсткая блокировка (а не проверка «вы не бот») — ждать бесполезно
+      if (/Request unsuccessful|Access denied/i.test(html)) throw new SourceError("сайт блокує запити з сервера (Incapsula: Request unsuccessful)");
       await new Promise((r) => setTimeout(r, 2000));
     }
     this.debug.browser = pageSummary(html);

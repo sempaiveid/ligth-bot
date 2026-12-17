@@ -30,6 +30,12 @@ export async function GET(req: Request) {
   try {
     await tg("setWebhook", { url: `https://${host}/api/telegram`, secret_token: webhookSecret(), allowed_updates: ["message", "callback_query"] });
     await tg("setMyCommands", { commands: BOT_COMMANDS });
+    // владельцу в меню — ещё /admin (статистика); остальные его не видят
+    const owner = await getStore().hget("meta", "owner");
+    if (owner) {
+      await tg("setMyCommands", { commands: [...BOT_COMMANDS, { command: "admin", description: "📈 Статистика (тільки для тебе)" }],
+        scope: { type: "chat", chat_id: Number(owner) } });
+    }
     await tg("setMyDescription", { description: BOT_DESCRIPTION });
     await tg("setMyShortDescription", { short_description: BOT_SHORT_DESCRIPTION });
     // имя меняем, только если другое (у Telegram на это жёсткий лимит частоты)

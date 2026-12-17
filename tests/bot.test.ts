@@ -458,9 +458,30 @@ const main = async () => {
   assert.ok(rep.text.includes("⚠️ Аварійне відключення: Аварійні ремонтні роботи, орієнтовно до 10.12 о 15:00"), rep.text);
   show("кнопка: авария", [rep]);
   HOUSES["с. Лиманка|вул. Перлинна"]["1/А"] = { sub_type_reason: ["GPV5.1"] };
+  // сайт блокирует бота: плановая проверка только что не прошла — кнопка не ждёт сайт, сразу отвечает по последнему графику
+  W.fail = true;
+  at(D2, 11, 20); await tick();
+  at(D2, 11, 22); W.pages = 0;
+  m = await say(2020, CHECK);
+  rep = m.filter((x) => x.uid === "2020").pop()!;
+  assert.ok(W.pages === 0 && rep.text.includes("не пускає бота") && rep.text.includes("останньої вдалої перевірки (о 11:05)"), rep.text);
+  W.fail = false;
   // кнопка «🔍 Перевірити на сайті ДТЕК» под «Зараз»
   m = await say(2020, "📊 Зараз");
   assert.ok(JSON.stringify(m[0].markup).includes('"check"'), "под «Зараз» — кнопка проверки");
+
+  // 28. /admin — статистика только владельцу (первый, кто нажал /start)
+  const ownerId = await store.hget("meta", "owner");
+  m = await say(Number(ownerId), "/admin");
+  assert.ok(m[0].text.includes("Статистика") && m[0].text.includes("Користувачів: <b>") && m[0].text.includes("(ти)") &&
+    m[0].text.includes("Сайт ДТЕК"), m[0].text);
+  show("админка", [m[0]]);
+  r = await cb(Number(ownerId), "admin");
+  assert.ok(r.edits[0]?.text.includes("Статистика"));
+  m = await say(2020, "/admin");
+  assert.ok(!m.some((x) => x.text.includes("Статистика")), "чужим статистику не показываем");
+  r = await cb(2020, "admin");
+  assert.ok(!r.edits.length);
 
   // старые русские кнопки (клавиатура ещё не обновилась) продолжают работать
   m = await say(2020, "📊 Сейчас");

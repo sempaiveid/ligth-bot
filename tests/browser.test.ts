@@ -42,7 +42,7 @@ srv.listen(0, async () => {
     const d = new Dtek();
     try {
       assert.ok(await d.ready(), d.err);
-      assert.equal(d.name, "сайт ДТЭК (браузер)");
+      assert.equal(d.name, "сайт ДТЕК (браузер)");
       const res = await resolveText(d, "Лиманка", "Перлинна", "1а");
       assert.deepEqual(res, { city: "с. Лиманка", street: "вул. Перлинна", house: "1/А" });
       console.log(`${mode}: ок за ${((Date.now() - t0) / 1000).toFixed(1)} с`, seen);

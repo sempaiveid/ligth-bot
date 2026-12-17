@@ -366,6 +366,52 @@ async function morningText(ctx: Ctx, uid: string, t: number, withBar = false): P
   return out.join("\n\n");
 }
 
+// ================================================================ статистика (только владельцу)
+
+/** /admin: пользователи, очереди, сколько уведомлений ушло, как дела с сайтом ДТЕК. Видит только владелец бота. */
+function adminText(st: State, t: number): string {
+  const td = today(t);
+  const when = (ms: number) => {
+    if (!ms) return "—";
+    const d = today(ms);
+    return `${d === td ? "сьогодні" : relDay(d, td)} о ${hhmm(ms)}`;
+  };
+  const users = Object.entries(st.users).sort(([, a], [, b]) => (a.joined || 0) - (b.joined || 0));
+  const active = users.filter(([, u]) => u.subs?.length);
+  const fresh = users.filter(([, u]) => u.joined && t - u.joined < 7 * 86400e3);
+  const groups: Record<string, number> = {};
+  for (const [uid] of active) for (const g of Object.keys(userGroups(st, uid))) groups[g] = (groups[g] || 0) + 1;
+  const kinds: Record<string, number> = { rem: 0, on: 0, morning: 0 };
+  for (const [k, v] of Object.entries(st.sent)) {
+    if (t - Number(v) > 86400e3) continue;
+    const p = k.split("|");
+    const kind = p[1] === "morning" ? "morning" : p[2];
+    if (kind in kinds) kinds[kind]++;
+  }
+  const fail = Number(st.meta.fail || 0);
+  const lines = [
+    "📈 <b>Статистика</b> · <i>бачиш тільки ти</i>", "",
+    `👥 Користувачів: <b>${users.length}</b> · з адресами: ${active.length} · нових за тиждень: ${fresh.length}`,
+    `🔢 Черги: ${Object.entries(groups).sort().map(([g, n]) => `${showGroup(g)} — ${n}`).join(" · ") || "—"}`,
+    `🏠 Адрес у базі: ${Object.keys(st.addrs).length}`,
+    `📨 За добу: нагадувань ${kinds.rem} · «світло увімкнули» ${kinds.on} · ранкових ${kinds.morning}`,
+    "", "📡 <b>Сайт ДТЕК</b>",
+    `${fail ? "⚠️" : "✅"} Остання вдала перевірка: ${when(Number(st.meta.fact_at || 0))}` +
+      (st.meta.last_source ? ` <i>(${esc(st.meta.last_source)})</i>` : ""),
+    `🕒 Остання спроба: ${when(Number(st.meta.last_tick || 0))}`,
+  ];
+  if (fail) lines.push(`❌ Невдалих поспіль: <b>${fail}</b>` + (st.meta.last_err ? `\n<i>${esc(String(st.meta.last_err).slice(0, 160))}</i>` : ""));
+  if (st.meta.last_update) lines.push(`🔄 ДТЕК оновлював графік: ${esc(updWhen(st.meta.last_update, td))}`);
+  lines.push("", "👤 <b>Хто користується</b>");
+  users.slice(0, 30).forEach(([uid, u], i) => {
+    const subs = (u.subs || []).map((x) => esc(subLabel(st, x))).join("; ") || "<i>без адрес</i>";
+    const since = u.joined ? ` · з ${parts(u.joined).date.slice(8, 10)}.${parts(u.joined).date.slice(5, 7)}` : "";
+    lines.push(`${i + 1}. <b>${esc(u.name)}</b>${uid === st.meta.owner ? " (ти)" : ""}${since}\n    ${subs}`);
+  });
+  if (users.length > 30) lines.push(`… і ще ${users.length - 30}`);
+  return lines.join("\n");
+}
+
 // ================================================================ картинки
 
 const short = (s: string, n: number) => (s.length > n ? s.slice(0, n - 1) + "…" : s);
@@ -687,6 +733,8 @@ async function handleMessage(ctx: Ctx, msg: any) {
       const mm = await morningMsg(ctx, uid, t);
       return void (await ctx.put(uid, "screen", mm.text, { photos: mm.photos }));
     }
+    case cmd === "/admin" && uid === st.meta.owner:
+      return void (await ctx.put(uid, "screen", adminText(st, t), { markup: inline([[{ text: "🔄 Оновити", data: "admin" }]]) }));
     case cmd.startsWith("/"):
       if (u.subs.length) { await ctx.put(uid, "kb", HELP, { markup: MAIN_KB }); return void (await ctx.clear(uid, "screen")); }
       return void (await ctx.put(uid, "screen", HELP));
@@ -727,6 +775,9 @@ async function handleCallback(ctx: Ctx, cq: any) {
     await ctx.put(uid, "screen", "🔢 <b>Обери свою чергу</b>\n<i>Її можна дізнатися на сайті ДТЕК або просто надіслати мені адресу.</i>", { markup: queueKb() });
   } else if (data.startsWith("q:")) {
     await addSubscription(ctx, uid, data.slice(2));
+  } else if (data === "admin") {
+    if (uid === st.meta.owner) await edit(adminText(st, t), inline([[{ text: "🔄 Оновити", data: "admin" }]]));
+    toast = "Оновлено";
   } else if (data === "check") {
     // ответить на нажатие сразу — проверка займёт 10–20 секунд
     await tgSoft("answerCallbackQuery", { callback_query_id: cq.id, text: "Дивлюся на сайті ДТЕК…" });
@@ -1040,7 +1091,10 @@ async function checkNow(ctx: Ctx, uid: string) {
     const t = now();
     for (const g of Object.keys(userGroups(ctx.st, uid))) before[g] = JSON.stringify(ctx.st.gsched[g] || {});
     const recent = !!ctx.st.meta.fact_at && t - Number(ctx.st.meta.fact_at) < 2 * 60000; // только что смотрели — не дёргаем сайт
-    if (!recent) ok = await refreshFromSite(ctx, t);
+    // сайт блокирует бота, и последняя попытка была только что — не ждём ещё раз, отвечаем по последнему графику
+    const blocked = Number(ctx.st.meta.fail || 0) > 0 && t - Number(ctx.st.meta.last_tick || 0) < 5 * 60000;
+    if (blocked) ok = false;
+    else if (!recent) ok = await refreshFromSite(ctx, t);
     await ctx.store.hset("meta", { last_tick: String(t) });
   } finally {
     await ctx.store.unlock("tick");
@@ -1049,8 +1103,9 @@ async function checkNow(ctx: Ctx, uid: string) {
   const ug = Object.entries(userGroups(st, uid));
   const lines = [`🔍 <b>Перевірив сайт ДТЕК</b> · ${hhmm(t)}`];
   if (!ok) {
-    lines.push(`😕 Сайт ДТЕК зараз не відповідає. Показую графік з останньої перевірки` +
-      (st.meta.fact_at ? ` (${hhmm(+st.meta.fact_at)})` : "") + ".");
+    const since = st.meta.fact_at ? `${relDay(today(+st.meta.fact_at), td) === "сьогодні" ? "" : relDay(today(+st.meta.fact_at), td) + " "}о ${hhmm(+st.meta.fact_at)}` : "";
+    lines.push(`😕 Сайт ДТЕК зараз не пускає бота. Показую графік з останньої вдалої перевірки${since ? ` (${since})` : ""} — ` +
+      "якщо ДТЕК його змінив, я цього поки не бачу.");
   } else if (ug.some(([g]) => before[g] !== JSON.stringify(st.gsched[g] || {}))) {
     lines.push("🔄 <b>Графік змінився</b> — що саме, написав вище ☝️");
   } else {
