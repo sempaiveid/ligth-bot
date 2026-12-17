@@ -41,7 +41,7 @@ export async function GET(req: Request) {
     const d = new Dtek(q.has("cache") ? getStore() : undefined);
     try {
       const ok = await d.ready();
-      out.dtek = { ok, source: d.name, error: d.err || null, days: ok ? Object.keys(factDays(d.fact)) : [], ms: Date.now() - t0 };
+      out.dtek = { ok, source: d.name, error: d.err || null, days: ok ? Object.keys(factDays(d.fact)) : [], ms: Date.now() - t0, page: d.debug };
       if (ok && q.has("streets")) {
         const t1 = Date.now();
         try {

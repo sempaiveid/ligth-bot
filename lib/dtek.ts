@@ -49,6 +49,16 @@ export function findCsrf(page: string): string {
   return m ? m[1] : "";
 }
 
+/** Коротко, что за страницу отдал сайт: заголовок, признаки защиты, начало текста (для диагностики). */
+export function pageSummary(page: string): string {
+  const title = (page.match(/<title[^>]*>([^<]*)<\/title>/i)?.[1] || "").trim();
+  const flags = ["incapsula", "hcaptcha", "recaptcha", "captcha", "Request unsuccessful", "Access denied", "cloudflare", "DisconSchedule"]
+    .filter((f) => page.toLowerCase().includes(f.toLowerCase()));
+  const text = page.replace(/<script[\s\S]*?<\/script>|<style[\s\S]*?<\/style>/gi, " ").replace(/<[^>]+>/g, " ")
+    .replace(/\s+/g, " ").trim().slice(0, 300);
+  return `${page.length} байт; title «${title}»; ${flags.join(",") || "—"}; текст: ${text}`;
+}
+
 function checkFact(fact: any, page = ""): any {
   if (fact && typeof fact === "object" && fact.data && typeof fact.data === "object") return fact;
   const hint = /incapsula|captcha/i.test(page) ? " (захист від ботів)" : "";
@@ -112,6 +122,9 @@ export class Dtek {
     try { await this.store.hset("dtek", { [field]: JSON.stringify({ at: Date.now(), data }) }); } catch (e) { console.log("кэш ДТЭК:", String(e)); }
   }
 
+  /** Что отдал сайт в последний раз (для /api/check). */
+  debug: { http?: string; browser?: string } = {};
+
   async ready(): Promise<boolean> {
     if (!this.tried) {
       this.tried = true;
@@ -138,6 +151,7 @@ export class Dtek {
       signal: AbortSignal.timeout(25000),
     });
     const page = await r.text();
+    this.debug.http = `HTTP ${r.status}; ${pageSummary(page)}`;
     if (!r.ok) throw new SourceError(`HTTP ${r.status}`);
     this.fact = checkFact(extractJsObject(page, "fact"), page);
     this.csrf = findCsrf(page);
@@ -172,6 +186,7 @@ export class Dtek {
       if (fact?.data) break;
       await new Promise((r) => setTimeout(r, 2000));
     }
+    this.debug.browser = pageSummary(html);
     this.fact = checkFact(fact, html);
     this.csrf = findCsrf(html) || (await this.page.evaluate(
       "(document.querySelector('meta[name=\"csrf-token\"]') || {}).content || ''"));
