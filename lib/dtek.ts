@@ -123,7 +123,7 @@ export class Dtek {
   }
 
   /** Что отдал сайт в последний раз (для /api/check). */
-  debug: { http?: string; browser?: string } = {};
+  debug: { http?: string; browser?: string; html?: string } = {};
 
   async ready(): Promise<boolean> {
     if (!this.tried) {
@@ -189,6 +189,7 @@ export class Dtek {
       await new Promise((r) => setTimeout(r, 2000));
     }
     this.debug.browser = pageSummary(html);
+    this.debug.html = html;
     this.fact = checkFact(fact, html);
     this.csrf = findCsrf(html) || (await this.page.evaluate(
       "(document.querySelector('meta[name=\"csrf-token\"]') || {}).content || ''"));

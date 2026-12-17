@@ -41,7 +41,26 @@ export async function GET(req: Request) {
     const d = new Dtek(q.has("cache") ? getStore() : undefined);
     try {
       const ok = await d.ready();
-      out.dtek = { ok, source: d.name, error: d.err || null, days: ok ? Object.keys(factDays(d.fact)) : [], ms: Date.now() - t0, page: d.debug };
+      const { html, ...page } = d.debug;
+      out.dtek = { ok, source: d.name, error: d.err || null, days: ok ? Object.keys(factDays(d.fact)) : [], ms: Date.now() - t0, page };
+      if (q.has("dump") && html) {
+        // где теперь график: упоминания и их окружение, скрипты, похожее на данные очередей
+        const around = (re: RegExp, n = 6, w = 160) => {
+          const res: string[] = [];
+          for (const m of html.matchAll(re)) {
+            res.push(html.slice(Math.max(0, m.index! - w), m.index! + w).replace(/\s+/g, " "));
+            if (res.length >= n) break;
+          }
+          return res;
+        };
+        out.dump = {
+          disconSchedule: around(/DisconSchedule/g),
+          gpv: around(/GPV\d/g, 3),
+          fact: around(/[^a-z]fact[^a-z]/gi, 4),
+          scripts: [...html.matchAll(/<script[^>]*src="([^"]+)"/g)].map((m) => m[1]).filter((x) => !/google|facebook|gtm|analytics/i.test(x)).slice(0, 30),
+          ajax: around(/ajax|getSchedule|shutdown|discon/gi, 8, 100),
+        };
+      }
       if (ok && q.has("streets")) {
         const t1 = Date.now();
         try {
