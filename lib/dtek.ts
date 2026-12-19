@@ -70,7 +70,7 @@ function parseAjax(txt: string): any {
   try {
     obj = JSON.parse(txt);
   } catch {
-    throw new SourceError("ajax повернув не JSON");
+    throw new SourceError(`ajax повернув не JSON: ${pageSummary(txt).slice(0, 260)}`);
   }
   if (!obj || ![true, 1, "true"].includes(obj.result)) throw new SourceError(`ajax result=${obj?.result}`);
   return obj;
@@ -128,11 +128,20 @@ export class Dtek {
     return this.page.evaluate(`(async () => {
       const keys = Object.keys(window).filter((k) => /discon|schedul|shutdown|fact|graph|preset|gpv/i.test(k));
       const out = { keys, scripts: {} };
-      for (const src of ["/dist/js/main.min.js", "/dist/js/libs.js"]) {
+      const srcs = [...document.querySelectorAll("script[src]")].map((s) => s.getAttribute("src"))
+        .filter((s) => s && (s.startsWith("/") || s.includes("dtek-oem")) && !/libs\.js|jquery|yii|Incapsula/.test(s));
+      const inl = [...document.querySelectorAll("script:not([src])")].map((s) => s.textContent || "");
+      out.inline = [];
+      for (const t of inl) for (const re of [/getHomeNum/g, /ajaxUrl|\/ajax/g, /csrf/gi]) {
+        let m; let n = 0;
+        while ((m = re.exec(t)) && n < 2) { out.inline.push(t.slice(Math.max(0, m.index - 200), m.index + 300)); n++; }
+      }
+      out.inline = out.inline.slice(0, 8);
+      for (const src of srcs) {
         try {
           const t = await (await fetch(src)).text();
           const hits = [];
-          for (const re of [/DisconSchedule/g, /getHomeNum/g, /getStreets/g, /method[=:]\s*["']?get[A-Za-z]+/g, /fact/g, /GPV/g]) {
+          for (const re of [/getHomeNum/g, /getStreets/g, /X-CSRF|csrf/gi, /DisconSchedule\.ajax|ajax\s*[:=]/g]) {
             let m; let n = 0;
             while ((m = re.exec(t)) && n < 3) { hits.push(t.slice(Math.max(0, m.index - 120), m.index + 160)); n++; }
           }
