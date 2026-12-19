@@ -136,7 +136,7 @@ export class Dtek {
       out.banner = [...document.querySelectorAll("div,p,span")].map((e) => (e.childElementCount ? "" : (e.textContent || "").trim()))
         .filter((t) => t.length > 20 && t.length < 400 && /аварі|екстрен|ГАВ|стабілізац/i.test(t)).slice(0, 12);
       const srcs = [...document.querySelectorAll("script[src]")].map((s) => s.getAttribute("src"))
-        .filter((s) => s && (s.startsWith("/") || s.includes("dtek-oem")) && !/libs\.js|jquery|yii|Incapsula/.test(s));
+        .filter((s) => s && (s.startsWith("/") || s.includes("dtek-oem")) && !/libs[.]js|jquery|yii|Incapsula/.test(s));
       const inl = [...document.querySelectorAll("script:not([src])")].map((s) => s.textContent || "");
       out.inline = [];
       for (const t of inl) for (const re of [/getHomeNum/g, /ajaxUrl|[/]ajax/g]) {
