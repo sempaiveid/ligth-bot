@@ -33,7 +33,10 @@ type State = {
   users: Record<string, User>; addrs: Record<string, Addr>; gsched: Record<string, Sched>;
   meta: Record<string, string>; sent: Record<string, string>; pending: Record<string, string[]>;
   msgs: Record<string, Record<string, number[]>>; // uid → слот → id сообщений бота (чтобы убирать старые)
+  area: Record<string, string>; // «c:<нас. пункт>» → аварии на известных улицах; «u:<uid>:<черга>» → что уже сообщили
 };
+/** Авария на улице: дома с одинаковой записью ДТЕК. */
+type AreaItem = { street: string; houses: string[]; sub: string; start: string; end: string; groups: string[] };
 
 const parseAll = <T>(h: Record<string, string>): Record<string, T> => {
   const out: Record<string, T> = {};
@@ -44,11 +47,12 @@ const parseAll = <T>(h: Record<string, string>): Record<string, T> => {
 };
 
 async function loadState(store: Store): Promise<State> {
-  const all = await store.hgetallMany(["users", "addrs", "gsched", "meta", "sent", "pending", "msgs"]);
-  const { users, addrs, gsched, meta, sent, pending, msgs } = all;
+  const all = await store.hgetallMany(["users", "addrs", "gsched", "meta", "sent", "pending", "msgs", "area"]);
+  const { users, addrs, gsched, meta, sent, pending, msgs, area } = all;
   return {
     users: parseAll<User>(users), addrs: parseAll<Addr>(addrs), gsched: parseAll<Sched>(gsched),
     meta: meta || {}, sent: sent || {}, pending: parseAll<string[]>(pending), msgs: parseAll<Record<string, number[]>>(msgs),
+    area: area || {},
   };
 }
 
@@ -198,6 +202,45 @@ const emLines = (st: State, addrs: string[]) => addrs.flatMap((aid) => {
   const a = st.addrs[aid];
   return homeUnscheduled(a) ? [emLine(a)] : nearActive(a) ? [nearLine(a)] : [];
 });
+/** Населённые пункты адресов пользователя: там и ищем «аварії в районі» для очередей без адреса. */
+const userCities = (st: State, uid: string) =>
+  [...new Set((st.users[uid]?.subs || []).map((x) => x.addr && st.addrs[x.addr]?.city).filter(Boolean) as string[])];
+const areaItems = (st: State, city: string): AreaItem[] => { try { return JSON.parse(st.area[`c:${city}`] || "[]"); } catch { return []; } };
+const placeLabel = (city: string, street: string) => addrLabel({ city, street, house: "" }).trim();
+/** «Лиманка, Перлинна (буд. 1, 3) · до 09:08» */
+const areaPlace = (city: string, it: AreaItem, td: string) =>
+  `${esc(placeLabel(city, it.street))} (буд. ${esc(housesList(it.houses))})` + (it.end ? ` · до ${esc(emEnd(it.end, td))}` : "");
+/** Записи одной улицы — в одну строку: все дома, самое позднее время восстановления. */
+function mergeStreets(xs: { city: string; it: AreaItem }[]): { city: string; it: AreaItem }[] {
+  const m = new Map<string, { city: string; it: AreaItem }>();
+  for (const x of xs) {
+    const k = `${x.city}|${x.it.street}`;
+    const y = m.get(k);
+    if (!y) { m.set(k, { city: x.city, it: { ...x.it, houses: [...x.it.houses] } }); continue; }
+    y.it.houses = [...new Set([...y.it.houses, ...x.it.houses])]
+      .sort((p, q) => (houseNo(p) ?? 1e9) - (houseNo(q) ?? 1e9) || p.localeCompare(q));
+    if ((dtekMs(x.it.end) || 0) > (dtekMs(y.it.end) || 0)) y.it.end = x.it.end;
+  }
+  return [...m.values()];
+}
+/** Аварии вокруг для очереди без адреса: та же очередь на улицах, которые знает бот, — или просто аварии в районе. */
+function areaFor(st: State, uid: string, g: string) {
+  const all = userCities(st, uid).flatMap((city) => areaItems(st, city).map((it) => ({ city, it })));
+  return { same: all.filter((x) => x.it.groups.includes(g)), other: all.filter((x) => !x.it.groups.includes(g)) };
+}
+function areaLines(st: State, uid: string, g: string, t: number): string[] {
+  const td = today(t);
+  const { same, other } = areaFor(st, uid, g);
+  const list = (xs: { city: string; it: AreaItem }[]) => {
+    const ys = mergeStreets(xs);
+    return ys.slice(0, 3).map((x) => areaPlace(x.city, x.it, td)).join("; ") + (ys.length > 3 ? ` та ще ${ys.length - 3}` : "");
+  };
+  if (same.length) return [`⚠️ <b>Аварія в черзі ${showGroup(g)} поруч:</b> ${list(same)}`,
+    "<i>Це будинки твоєї черги неподалік. Точно за твоїм будинком скажу, якщо додаси адресу.</i>"];
+  if (other.length) return [`⚠️ Аварії в районі: ${list(other)}`,
+    `<i>Чи зачепило чергу ${showGroup(g)} — ДТЕК не повідомляє. Щоб знати точно, додай адресу.</i>`];
+  return [];
+}
 const inWords = (ms: number) => (ms < 60000 ? "менше хвилини" : fmtDur(ms / 60000));
 
 // ================================================================ кнопки
@@ -394,6 +437,7 @@ function statusText(st: State, uid: string, t: number): string {
     const tl = timeline(st.gsched[g] || {});
     const cur = tl.find((x) => x.k === "0" && x.s <= t && t < x.e);
     lines.push(...emLines(st, info.addrs)); // авария важнее графика — первой строкой
+    if (!info.addrs.length) lines.push(...areaLines(st, uid, g, t));
     lines.push(cur ? `🔴 <b>Світла немає</b> за графіком до <b>${fmtEnd(cur.e, today(t))}</b> · ще ${inWords(cur.e - t)}`
       : "🟢 <b>Світло є</b> за графіком");
     lines.push(nextLine(tl, cur ? cur.e : t, t));
@@ -414,7 +458,8 @@ function dayText(st: State, uid: string, day: string, td: string, withBar = fals
   const t = now();
   const blocks = ug.map(([g, info]) => {
     const slots = st.gsched[g]?.[day];
-    return [groupLine(g, info.labels), day === td ? nowStatus(st, g, t, info.addrs) : "", withBar && slots ? bar(slots) : "", dayQuote(slots)]
+    return [groupLine(g, info.labels), day === td ? nowStatus(st, g, t, info.addrs) : "",
+      ...(day === td && !info.addrs.length ? areaLines(st, uid, g, t) : []), withBar && slots ? bar(slots) : "", dayQuote(slots)]
       .filter(Boolean).join("\n");
   });
   return [dayHead(day, td), ...blocks].join("\n\n") + (withBar ? `\n${LEGEND}` : "");
@@ -437,6 +482,7 @@ async function morningText(ctx: Ctx, uid: string, t: number, withBar = false): P
     const slots = st.gsched[g]?.[day];
     const lines = [groupLine(g, info.labels), nowStatus(st, g, t, info.addrs), withBar && slots ? bar(slots) : "", dayQuote(slots)];
     if (!activeEm(st, info.addrs, t)) lines.push(...emLines(st, info.addrs));
+    if (!info.addrs.length) lines.push(...areaLines(st, uid, g, t));
     out.push(lines.filter(Boolean).join("\n"));
   }
   out.push(await weatherText(ctx.store, userCity(st, uid), day, p.h));
@@ -944,12 +990,14 @@ function dtekMs(s?: string): number | null {
 async function refreshAddresses(ctx: Ctx) {
   const st = ctx.st;
   const used = new Set(Object.values(st.users).flatMap((u) => (u.subs || []).filter((s) => s.addr).map((s) => s.addr!)));
+  const fetched = new Map<string, Record<string, any>>(); // «нас. пункт|вулиця» → дома
   for (const aid of [...used].sort()) {
     const a = st.addrs[aid];
     if (!a) continue;
     let rec: any, street: Record<string, any>;
     try {
       street = await ctx.dtek.houses(a.city, a.street, true);
+      fetched.set(`${a.city}|${a.street}`, street);
       rec = street[a.house];
     } catch (e: any) {
       console.log("дома:", String(e?.message || e).slice(0, 200));
@@ -1017,8 +1065,71 @@ async function refreshAddresses(ctx: Ctx) {
     }
     if (changed) await ctx.saveAddr(aid);
   }
+  await refreshArea(ctx, fetched);
   const gone = Object.keys(st.addrs).filter((k) => !used.has(k));
   if (gone.length) { await ctx.store.hdel("addrs", ...gone); gone.forEach((k) => delete st.addrs[k]); }
+}
+
+/**
+ * «Аварії в районі»: аварии на всех улицах, которые бот и так проверяет (улицы адресов подписчиков).
+ * Тем, у кого очередь без адреса, — предупреждение, если авария у домов этой же очереди в их населённом пункте.
+ */
+async function refreshArea(ctx: Ctx, fetched: Map<string, Record<string, any>>) {
+  const st = ctx.st, td = today();
+  const byCity: Record<string, AreaItem[]> = {};
+  for (const [key, houses] of fetched) {
+    const [city, street] = key.split("|");
+    byCity[city] ||= [];
+    const items = new Map<string, AreaItem>();
+    for (const [h, rec] of Object.entries(houses || {})) {
+      const info = houseInfo(rec);
+      if (!info.subType || !isUnscheduled(info.subType)) continue;
+      const k = [info.subType, info.start, info.end].join("|");
+      const it = items.get(k) || { street, houses: [], sub: info.subType, start: info.start, end: info.end, groups: [] };
+      it.houses.push(h);
+      for (const g of info.groups) if (!it.groups.includes(g)) it.groups.push(g);
+      items.set(k, it);
+    }
+    for (const it of items.values()) {
+      it.houses.sort((x, y) => (houseNo(x) ?? 1e9) - (houseNo(y) ?? 1e9) || x.localeCompare(y));
+      byCity[city].push(it);
+    }
+  }
+  const upd: Record<string, string> = {}, del: string[] = [];
+  for (const [city, items] of Object.entries(byCity)) {
+    const v = JSON.stringify(items);
+    if (st.area[`c:${city}`] !== v) upd[`c:${city}`] = v;
+  }
+  for (const k of Object.keys(st.area)) if (k.startsWith("c:") && !(k.slice(2) in byCity)) del.push(k);
+  Object.assign(st.area, upd);
+  for (const k of del) delete st.area[k];
+  // предупреждения для очередей без адреса
+  const seen = new Set<string>();
+  for (const uid of Object.keys(st.users)) {
+    for (const [g, info] of Object.entries(userGroups(st, uid))) {
+      if (info.addrs.length) continue;
+      const key = `u:${uid}:${g}`;
+      seen.add(key);
+      const { same } = areaFor(st, uid, g);
+      const sig = same.map((x) => `${x.city}|${x.it.street}|${x.it.sub}|${x.it.start}|${x.it.end}`).sort().join(";");
+      const prev = st.area[key] || "";
+      if (sig === prev) continue; // подпись без списка домов: новые дома в той же записи — та же авария
+      let text = "";
+      if (sig) {
+        text = `⚠️ <b>Аварія поруч у черзі ${showGroup(g)}</b>\n\n` +
+          "ДТЕК показує аварійне відключення для будинків твоєї черги неподалік:\n" +
+          mergeStreets(same).slice(0, 5).map((x) => `• ${areaPlace(x.city, x.it, td)}`).join("\n") +
+          "\n\nЯкщо світла нема — можливо, через це. Точно за твоїм будинком скажу, якщо додаси адресу.";
+      } else if (prev) {
+        text = `✅ <b>Аварію поруч у черзі ${showGroup(g)} скасовано</b>\n\nДТЕК більше не показує її на вулицях неподалік.`;
+      }
+      if (text) await ctx.put(uid, `area:${g}`, text);
+      if (sig) { st.area[key] = sig; upd[key] = sig; } else if (prev) { delete st.area[key]; del.push(key); }
+    }
+  }
+  for (const k of Object.keys(st.area)) if (k.startsWith("u:") && !seen.has(k)) { delete st.area[k]; del.push(k); }
+  if (Object.keys(upd).length) await ctx.store.hset("area", upd);
+  if (del.length) await ctx.store.hdel("area", ...del);
 }
 
 /** «11.12.2026 11:52» → «о 11:52» (сегодня) или «10.12 о 23:45». */
@@ -1226,6 +1337,7 @@ async function checkNow(ctx: Ctx, uid: string) {
     const em = ems.length > 0;
     lines.push(...ems);
     if (info.addrs.length && !em) lines.push("✅ Аварій за адресою і поруч ДТЕК не показує");
+    if (!info.addrs.length) lines.push(...areaLines(st, uid, g, t));
     if (!cur && !em) {
       lines.push("<i>Якщо світла все одно немає — найімовірніше, аварія, яку ДТЕК ще не вніс на сайт. " +
         "Я перевіряю сайт кожні 15 хвилин і напишу, щойно вона з'явиться.</i>");

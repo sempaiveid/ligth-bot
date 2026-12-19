@@ -439,6 +439,9 @@ const main = async () => {
   assert.ok(near && near.text.includes("сусідніх будинків: <b>1/Б</b>") && near.text.includes("Орієнтовне відновлення: <b>10.12 о 19:08</b>") &&
     !near.text.includes("<b>1, "), JSON.stringify(m.map((x) => x.text)));
   assert.ok(m.some((x) => x.uid === "222" && x.text.includes("Аварія поруч з вами")), "всем, кто подписан на 1/А");
+  const area = m.find((x) => x.uid === "111" && x.text.includes("Аварія поруч у черзі 2.2"));
+  assert.ok(area && area.text.includes("• Лиманка, Перлинна (буд. 1) · до 12:00"), JSON.stringify(m.map((x) => [x.uid, x.text.slice(0, 60)])));
+  show("авария в районе для очереди без адреса", [area!]);
   assert.ok(!m.some((x) => x.uid === "1010" && x.text.includes("Аварія поруч")), "у самого 1/Б нет записи «по соседству» — у него своя авария");
   show("авария поруч", [near!]);
   m = await say(111, "📊 Зараз");
@@ -450,6 +453,14 @@ const main = async () => {
   assert.ok(blk.includes("⚠️ <b>Аварія поруч — світла, найімовірніше, немає</b> · орієнтовно до 19:08") &&
     blk.includes("ДТЕК показує її для буд. 1/Б") && !blk.includes("Зараз світло є"), tdy);
   show("сьогодні при аварии поруч", [{ uid: "111", text: tdy } as any]);
+  // у 111 есть ещё очередь 2.2 без адреса: дом «1» (черга 2.2) на той же улице с аварией — предупреждение «в районі»
+  const b22 = tdy.split("\n\n").find((x) => x.includes("Черга <b>2.2</b>"))!;
+  assert.ok(b22.includes("⚠️ <b>Аварія в черзі 2.2 поруч:</b> Лиманка, Перлинна (буд. 1) · до 12:00"), b22);
+  // у 6060 очередь 3.2 без адреса и адрес в Лиманке: у 3.2 аварий нет, но в районе есть — мягкое предупреждение
+  m = await say(6060, "📊 Зараз");
+  const z = to(m, 6060).find((t) => t.includes("Що зараз"))!;
+  assert.ok(z.includes("⚠️ Аварії в районі: Лиманка, Перлинна (буд. 1, 1/Б) · до 19:08") && z.includes("Чи зачепило чергу 3.2 — ДТЕК не повідомляє"), z);
+  show("зараз: аварии в районе", [{ uid: "6060", text: z } as any]);
   at(D2, 10, 43); m = await tick(); // те же данные — второй раз не пишем
   assert.ok(!m.some((x) => x.text.includes("Аварія поруч")), JSON.stringify(m.map((x) => x.text)));
   HOUSES["с. Лиманка|вул. Перлинна"]["1/Б"] = { sub_type_reason: ["GPV5.1"] };
@@ -457,6 +468,7 @@ const main = async () => {
   at(D2, 10, 47); m = await tick();
   const nearOff = m.find((x) => x.uid === "111" && x.text.includes("Аварію поруч скасовано"));
   assert.ok(nearOff && nearOff.text.includes("тривала 10 хв"), JSON.stringify(m.map((x) => x.text)));
+  assert.ok(m.some((x) => x.uid === "111" && x.text.includes("Аварію поруч у черзі 2.2 скасовано")), JSON.stringify(m.map((x) => x.text)));
   assert.ok(DELETED.includes(near!.id!), "сообщение об аварии поруч заменяется отменой");
 
   // 27. Кнопка «🔍 Нема світла? Перевірити ДТЕК»: сразу на сайт
