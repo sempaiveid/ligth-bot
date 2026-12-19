@@ -64,9 +64,9 @@ export async function GET(req: Request) {
         };
       }
       if (ok && q.has("probe")) {
-        out.probe = await d.debugProbe([["method", "getHomeNum"], ["data[0][name]", "city"], ["data[0][value]", q.get("city") || ""],
+        out.probe = q.has("scan") ? null : await d.debugProbe([["method", "getHomeNum"], ["data[0][name]", "city"], ["data[0][value]", q.get("city") || ""],
           ["data[1][name]", "street"], ["data[1][value]", q.get("street") || ""], ["data[2][name]", "house_num"], ["data[2][value]", ""]]);
-        if (q.has("scan")) out.scan = await d.debugScan();
+        if (q.has("scan")) { try { out.scan = await d.debugScan(); } catch (e: any) { out.scan = { error: String(e?.message || e).slice(0, 500) }; } }
       }
       if (ok && q.has("streets")) {
         const t1 = Date.now();
