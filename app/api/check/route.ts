@@ -36,7 +36,7 @@ export async function GET(req: Request) {
     }
     out.active = getStore().kind;
   }
-  if (q.has("dtek") || (!q.has("db") && !q.has("card") && !q.has("geo") && !q.has("addrs"))) {
+  if (q.has("dtek") || (!q.has("db") && !q.has("card") && !q.has("geo") && !q.has("addrs") && !q.has("state"))) {
     const t0 = Date.now();
     const d = new Dtek(q.has("cache") ? getStore() : undefined);
     try {
@@ -94,6 +94,14 @@ export async function GET(req: Request) {
     } finally {
       await d.close();
     }
+  }
+  if (q.has("state")) {
+    // что бот сейчас знает: служебные отметки и график выбранной очереди
+    const store = getStore();
+    const [meta, gs] = await Promise.all([store.hgetall("meta"), store.hgetall("gsched")]);
+    out.meta = Object.fromEntries(Object.entries(meta || {}).filter(([k]) => !/token|secret|owner/i.test(k)));
+    const g = q.get("group");
+    out.gsched = g ? JSON.parse(gs?.[g] || "null") : Object.keys(gs || {});
   }
   if (q.has("addrs")) {
     // адреса подписчиков: что записано в базе и что сейчас показывает ДТЕК по дому

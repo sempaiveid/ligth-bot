@@ -991,6 +991,7 @@ async function refreshAddresses(ctx: Ctx) {
   const st = ctx.st;
   const used = new Set(Object.values(st.users).flatMap((u) => (u.subs || []).filter((s) => s.addr).map((s) => s.addr!)));
   const fetched = new Map<string, Record<string, any>>(); // «нас. пункт|вулиця» → дома
+  const failedCities = new Set<string>(); // там «аварії в районі» не пересчитываем — данные неполные
   for (const aid of [...used].sort()) {
     const a = st.addrs[aid];
     if (!a) continue;
@@ -1000,8 +1001,10 @@ async function refreshAddresses(ctx: Ctx) {
       fetched.set(`${a.city}|${a.street}`, street);
       rec = street[a.house];
     } catch (e: any) {
+      // одна улица не ответила — остальные адреса всё равно проверяем
       console.log("дома:", String(e?.message || e).slice(0, 200));
-      return;
+      failedCities.add(a.city);
+      continue;
     }
     if (!rec) continue;
     const info = houseInfo(rec);
@@ -1065,7 +1068,7 @@ async function refreshAddresses(ctx: Ctx) {
     }
     if (changed) await ctx.saveAddr(aid);
   }
-  await refreshArea(ctx, fetched);
+  await refreshArea(ctx, fetched, failedCities);
   const gone = Object.keys(st.addrs).filter((k) => !used.has(k));
   if (gone.length) { await ctx.store.hdel("addrs", ...gone); gone.forEach((k) => delete st.addrs[k]); }
 }
@@ -1074,11 +1077,12 @@ async function refreshAddresses(ctx: Ctx) {
  * «Аварії в районі»: аварии на всех улицах, которые бот и так проверяет (улицы адресов подписчиков).
  * Тем, у кого очередь без адреса, — предупреждение, если авария у домов этой же очереди в их населённом пункте.
  */
-async function refreshArea(ctx: Ctx, fetched: Map<string, Record<string, any>>) {
+async function refreshArea(ctx: Ctx, fetched: Map<string, Record<string, any>>, failed = new Set<string>()) {
   const st = ctx.st, td = today();
   const byCity: Record<string, AreaItem[]> = {};
   for (const [key, houses] of fetched) {
     const [city, street] = key.split("|");
+    if (failed.has(city)) continue;
     byCity[city] ||= [];
     const items = new Map<string, AreaItem>();
     for (const [h, rec] of Object.entries(houses || {})) {
@@ -1100,7 +1104,7 @@ async function refreshArea(ctx: Ctx, fetched: Map<string, Record<string, any>>) 
     const v = JSON.stringify(items);
     if (st.area[`c:${city}`] !== v) upd[`c:${city}`] = v;
   }
-  for (const k of Object.keys(st.area)) if (k.startsWith("c:") && !(k.slice(2) in byCity)) del.push(k);
+  for (const k of Object.keys(st.area)) if (k.startsWith("c:") && !(k.slice(2) in byCity) && !failed.has(k.slice(2))) del.push(k);
   Object.assign(st.area, upd);
   for (const k of del) delete st.area[k];
   // предупреждения для очередей без адреса
