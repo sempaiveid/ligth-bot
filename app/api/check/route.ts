@@ -63,6 +63,11 @@ export async function GET(req: Request) {
           words: around(/черг|графік|Графік|discon|Введіть|адрес[уи]/g, 12, 120),
         };
       }
+      if (ok && q.has("probe")) {
+        out.probe = await d.debugProbe([["method", "getHomeNum"], ["data[0][name]", "city"], ["data[0][value]", q.get("city") || ""],
+          ["data[1][name]", "street"], ["data[1][value]", q.get("street") || ""], ["data[2][name]", "house_num"], ["data[2][value]", ""]]);
+        if (q.has("scan")) out.scan = await d.debugScan();
+      }
       if (ok && q.has("streets")) {
         const t1 = Date.now();
         try {

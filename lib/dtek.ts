@@ -152,6 +152,29 @@ export class Dtek {
     })()`);
   }
 
+  /** Пробы запроса домов разными способами (для /api/check?probe): что пропускает защита сайта. */
+  async debugProbe(fields: Fields): Promise<any> {
+    if (!this.page) return null;
+    const body = new URLSearchParams(fields).toString();
+    const run = (js: string) => this.page.evaluate(js).catch((e: any) => "ERR " + (e?.message || e));
+    const out: any = {};
+    out.cookies = await run("document.cookie.split(';').map((c) => c.trim().split('=')[0])");
+    out.jquery = await run("typeof jQuery");
+    out.ajaxSetup = await run("typeof jQuery !== 'undefined' ? JSON.stringify(Object.keys(jQuery.ajaxSettings.headers || {})) : null");
+    const short = (t: any) => typeof t === "string" ? pageSummary(t).slice(0, 200) : t;
+    out.fetch = short(await run(`(${JS_AJAX})(${JSON.stringify([BASE + "/ua/ajax", body, this.csrf])})`));
+    out.jq = short(await run(`new Promise((res) => {
+      if (typeof jQuery === 'undefined') return res('no jQuery');
+      jQuery.ajax({url: '/ua/ajax', type: 'POST', data: ${JSON.stringify(body)}, dataType: 'text',
+        success: (t) => res(t), error: (x) => res('HTTP ' + x.status + ' ' + String(x.responseText || '').slice(0, 300))});
+    })`));
+    await new Promise((r) => setTimeout(r, 6000)); // дать скрипту защиты дописать свои куки
+    out.cookiesLater = await run("document.cookie.split(';').map((c) => c.trim().split('=')[0])");
+    out.fetchLater = short(await run(`(${JS_AJAX})(${JSON.stringify([BASE + "/ua/ajax", body, this.csrf])})`));
+    out.net = this.debug.net;
+    return out;
+  }
+
   /** Что отдал сайт в последний раз (для /api/check). */
   debug: { http?: string; browser?: string; html?: string; net?: string[] } = {};
 
