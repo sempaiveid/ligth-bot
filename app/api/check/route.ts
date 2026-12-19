@@ -106,7 +106,7 @@ export async function GET(req: Request) {
         const a = JSON.parse(v);
         let live: any = null;
         try { live = (await d.houses(a.city, a.street, true))[a.house] || null; } catch (e: any) { live = { error: String(e?.message || e) }; }
-        out.addrs.push({ house: `${a.city}, ${a.street}, ${a.house}`, group: a.group, saved: a.home, live });
+        out.addrs.push({ house: `${a.city}, ${a.street}, ${a.house}`, group: a.group, saved: a.home, near: a.near || "", live });
       }
     } finally {
       await d.close();
