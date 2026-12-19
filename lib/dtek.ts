@@ -130,6 +130,11 @@ export class Dtek {
     return this.page.evaluate(`(async () => {
       const keys = Object.keys(window).filter((k) => /discon|schedul|shutdown|fact|graph|preset|gpv/i.test(k));
       const out = { keys, scripts: {} };
+      out.links = [...new Set([...document.querySelectorAll("a[href]")].map((a) => a.getAttribute("href") + " | " + (a.textContent || "").trim().slice(0, 40))
+        .filter((x) => /shutdown|outage|avar|vidkl|emerg|map|мап|карт|аварі|відключ/i.test(x)))].slice(0, 30);
+      out.discon = typeof DisconSchedule !== "undefined" ? Object.keys(DisconSchedule) : null;
+      out.banner = [...document.querySelectorAll("div,p,span")].map((e) => (e.childElementCount ? "" : (e.textContent || "").trim()))
+        .filter((t) => t.length > 20 && t.length < 400 && /аварі|екстрен|ГАВ|стабілізац/i.test(t)).slice(0, 12);
       const srcs = [...document.querySelectorAll("script[src]")].map((s) => s.getAttribute("src"))
         .filter((s) => s && (s.startsWith("/") || s.includes("dtek-oem")) && !/libs\.js|jquery|yii|Incapsula/.test(s));
       const inl = [...document.querySelectorAll("script:not([src])")].map((s) => s.textContent || "");
@@ -143,7 +148,8 @@ export class Dtek {
         try {
           const t = await (await fetch(src)).text();
           const hits = [];
-          for (const re of [/getHomeNum/g, /getStreets/g, /X-CSRF|csrf/gi, /DisconSchedule\.ajax|ajax\s*[:=]/g]) {
+          out.methods = [...new Set([...(out.methods || []), ...[...t.matchAll(/["'](get[A-Z]\w+)["']/g)].map((m) => m[1])])];
+          for (const re of [/getHomeNum/g, /getStreets/g, /DisconSchedule\.ajax|ajax\s*[:=]/g]) {
             let m; let n = 0;
             while ((m = re.exec(t)) && n < 3) { hits.push(t.slice(Math.max(0, m.index - 120), m.index + 160)); n++; }
           }
