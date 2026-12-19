@@ -311,15 +311,46 @@ function scheduleBlock(st: State, g: string, t: string, withBar = true): string 
 }
 
 /** «🟢 Сейчас свет есть · отключение в 21:00» / «🔴 Сейчас света нет · до 14:30, ещё 2 ч» */
-function nowStatus(st: State, g: string, t: number): string {
+/** Авария, которая идёт прямо сейчас по адресам очереди: своя или у соседей. */
+function activeEm(st: State, addrs: string[], t: number): { near: boolean; end: string; houses: string[] } | null {
+  for (const aid of addrs) {
+    const a = st.addrs[aid];
+    if (!a) continue;
+    const own = homeUnscheduled(a);
+    const sig = own ? a.home : nearActive(a) ? a.near! : "";
+    if (!sig) continue;
+    const [, start, end] = sig.split("|");
+    const sm = dtekMs(start);
+    if (sm && t < sm - 60000) continue; // ещё не началась
+    return { near: !own, end, houses: own ? [] : nearHouses(sig) };
+  }
+  return null;
+}
+/** «09:08 19.12.2026» → «09:08» (сегодня) или «19.12 о 09:08». */
+const emEnd = (end: string, td: string) => {
+  const ms = dtekMs(end);
+  return ms && today(ms) === td ? hhmm(ms) : dtekTime(end);
+};
+
+function nowStatus(st: State, g: string, t: number, addrs: string[] = []): string {
   const td = today(t);
   const tl = timeline(st.gsched[g] || {});
   const cur = tl.find((x) => x.k === "0" && x.s <= t && t < x.e);
-  if (cur) return `🔴 <b>Зараз світла немає</b> · до ${fmtEnd(cur.e, td)}, ще ${inWords(cur.e - t)}`;
   const next = tl.find((x) => x.k === "0" && x.s > t);
+  const dd = next ? diffDays(parts(next.s).date, td) : 0;
+  const when = !next ? "" : dd === 0 ? `о ${hhmm(next.s)}` : dd === 1 ? `завтра о ${hhmm(next.s)}` : `${relDay(parts(next.s).date, td)} о ${hhmm(next.s)}`;
+  const em = activeEm(st, addrs, t);
+  if (em) {
+    // авария важнее графика: по графику свет «есть», а на деле его нет
+    const till = em.end ? ` · орієнтовно до ${esc(emEnd(em.end, td))}` : "";
+    const head = em.near
+      ? `⚠️ <b>Аварія поруч — світла, найімовірніше, немає</b>${till}\n<i>ДТЕК показує її для буд. ${esc(housesList(em.houses))}</i>`
+      : `⚠️ <b>Аварійне відключення</b>${till}`;
+    const sched = cur ? `🗓 За графіком теж відключення до ${fmtEnd(cur.e, td)}` : next ? `🗓 За графіком наступне відключення ${when}` : "";
+    return head + (sched ? `\n${sched}` : "");
+  }
+  if (cur) return `🔴 <b>Зараз світла немає</b> · до ${fmtEnd(cur.e, td)}, ще ${inWords(cur.e - t)}`;
   if (!next) return "🟢 <b>Зараз світло є</b>";
-  const dd = diffDays(parts(next.s).date, td);
-  const when = dd === 0 ? `о ${hhmm(next.s)}` : dd === 1 ? `завтра о ${hhmm(next.s)}` : `${relDay(parts(next.s).date, td)} о ${hhmm(next.s)}`;
   return `🟢 <b>Зараз світло є</b> · відключення ${when}`;
 }
 
@@ -362,10 +393,10 @@ function statusText(st: State, uid: string, t: number): string {
     lines.push("", groupLine(g, info.labels));
     const tl = timeline(st.gsched[g] || {});
     const cur = tl.find((x) => x.k === "0" && x.s <= t && t < x.e);
+    lines.push(...emLines(st, info.addrs)); // авария важнее графика — первой строкой
     lines.push(cur ? `🔴 <b>Світла немає</b> за графіком до <b>${fmtEnd(cur.e, today(t))}</b> · ще ${inWords(cur.e - t)}`
       : "🟢 <b>Світло є</b> за графіком");
     lines.push(nextLine(tl, cur ? cur.e : t, t));
-    lines.push(...emLines(st, info.addrs));
   }
   if (!Object.keys(ug).length) lines.push("", howTo(true));
   const foot: string[] = [];
@@ -383,7 +414,7 @@ function dayText(st: State, uid: string, day: string, td: string, withBar = fals
   const t = now();
   const blocks = ug.map(([g, info]) => {
     const slots = st.gsched[g]?.[day];
-    return [groupLine(g, info.labels), day === td ? nowStatus(st, g, t) : "", withBar && slots ? bar(slots) : "", dayQuote(slots)]
+    return [groupLine(g, info.labels), day === td ? nowStatus(st, g, t, info.addrs) : "", withBar && slots ? bar(slots) : "", dayQuote(slots)]
       .filter(Boolean).join("\n");
   });
   return [dayHead(day, td), ...blocks].join("\n\n") + (withBar ? `\n${LEGEND}` : "");
@@ -404,8 +435,8 @@ async function morningText(ctx: Ctx, uid: string, t: number, withBar = false): P
   const out = [`☀️ <b>Доброго ранку!</b> · ${WD_FULL[p.wd]}, ${p.d} ${MONTHS[p.m - 1]}`];
   for (const [g, info] of Object.entries(userGroups(st, uid))) {
     const slots = st.gsched[g]?.[day];
-    const lines = [groupLine(g, info.labels), nowStatus(st, g, t), withBar && slots ? bar(slots) : "", dayQuote(slots)];
-    lines.push(...emLines(st, info.addrs));
+    const lines = [groupLine(g, info.labels), nowStatus(st, g, t, info.addrs), withBar && slots ? bar(slots) : "", dayQuote(slots)];
+    if (!activeEm(st, info.addrs, t)) lines.push(...emLines(st, info.addrs));
     out.push(lines.filter(Boolean).join("\n"));
   }
   out.push(await weatherText(ctx.store, userCity(st, uid), day, p.h));
@@ -469,7 +500,9 @@ function cardData(st: State, g: string, info: GInfo, t: number): CardData {
   const cur = tl.find((x) => x.k === "0" && x.s <= t && t < x.e);
   const next = tl.find((x) => x.k === "0" && x.s > t);
   const nextDay = next ? diffDays(parts(next.s).date, td) : 99;
-  const status = cur ? { on: false, text: `Немає світла · до ${fmtEnd(cur.e, td)}` }
+  const em = activeEm(st, info.addrs, t);
+  const status = em ? { on: false, text: `${em.near ? "Аварія поруч" : "Аварія"}${em.end ? ` · до ${emEnd(em.end, td)}` : ""}` }
+    : cur ? { on: false, text: `Немає світла · до ${fmtEnd(cur.e, td)}` }
     : { on: true, text: nextDay === 0 ? `Світло є · до ${hhmm(next!.s)}` : nextDay === 1 ? `Світло є · до завтра ${hhmm(next!.s)}` : "Світло є" };
   return {
     title: `Черга ${showGroup(g)}`,
@@ -535,7 +568,7 @@ async function sendSubscribed(ctx: Ctx, uid: string, g: string, head: string, td
   }
   const t = now();
   const photos = await cardsFor(ctx.st, uid, t, g);
-  await ctx.put(uid, "kb", `${head}${nowStatus(ctx.st, g, t)}\n\n${scheduleBlock(ctx.st, g, td, !photos.length)}${doneTail}`,
+  await ctx.put(uid, "kb", `${head}${nowStatus(ctx.st, g, t, userGroups(ctx.st, uid)[g]?.addrs)}\n\n${scheduleBlock(ctx.st, g, td, !photos.length)}${doneTail}`,
     { markup: MAIN_KB, photos });
   await ctx.clear(uid, "temp", "screen");
 }

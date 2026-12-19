@@ -443,6 +443,13 @@ const main = async () => {
   show("авария поруч", [near!]);
   m = await say(111, "📊 Зараз");
   assert.ok(to(m, 111).some((t) => t.includes("⚠️ Аварія поруч — ДТЕК показує її для буд. 1/Б, орієнтовно до 10.12 о 19:08")), to(m, 111).join("\n"));
+  // «Сьогодні»: по графику свет есть, но авария важнее — так и пишем вместо «Зараз світло є»
+  m = await say(111, "💡 Сьогодні");
+  const tdy = to(m, 111).find((t) => t.includes("Сьогодні"))!;
+  const blk = tdy.split("\n\n").find((x) => x.includes("черга <b>5.1</b>"))!;
+  assert.ok(blk.includes("⚠️ <b>Аварія поруч — світла, найімовірніше, немає</b> · орієнтовно до 19:08") &&
+    blk.includes("ДТЕК показує її для буд. 1/Б") && !blk.includes("Зараз світло є"), tdy);
+  show("сьогодні при аварии поруч", [{ uid: "111", text: tdy } as any]);
   at(D2, 10, 43); m = await tick(); // те же данные — второй раз не пишем
   assert.ok(!m.some((x) => x.text.includes("Аварія поруч")), JSON.stringify(m.map((x) => x.text)));
   HOUSES["с. Лиманка|вул. Перлинна"]["1/Б"] = { sub_type_reason: ["GPV5.1"] };
