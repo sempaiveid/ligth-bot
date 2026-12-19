@@ -101,6 +101,8 @@ export class Dtek {
   private cookies = "";
   private browser: any = null;
   private page: any = null;
+  /** Свой первый запрос страницы к /ua/ajax ответил — после этого защита сайта пропускает и наши. */
+  private pageAjax: Promise<void> | null = null;
   private streetsCache: Record<string, string[]> | null = null;
   private housesCache = new Map<string, Record<string, any>>();
   private freshHouses = new Set<string>();
@@ -239,7 +241,7 @@ export class Dtek {
         net.push(`← ${r.status()} ${r.url()} ${(await r.text()).slice(0, 400)}`);
       } catch { /* тело недоступно */ }
     });
-    await this.page.goto(BASE + "/ua/shutdowns", { waitUntil: "domcontentloaded", timeout: 60000 });
+    await this.loadPage();
     let fact: any = null, html = "";
     for (let i = 0; i < 25; i++) { // ждём, пока пройдёт проверка «вы не бот»
       try {
@@ -261,6 +263,52 @@ export class Dtek {
       "(document.querySelector('meta[name=\"csrf-token\"]') || {}).content || ''"));
     this.mode = "browser";
     this.name = "сайт ДТЕК (браузер)";
+  }
+
+  /** Открыть (или заново открыть) страницу отключений и запомнить, когда она сама сходит в /ua/ajax. */
+  private async loadPage() {
+    this.pageAjax = new Promise<void>((resolve) => {
+      const on = (r: any) => {
+        if (!r.url().includes("/ua/ajax")) return;
+        this.page.off("response", on);
+        resolve();
+      };
+      this.page.on("response", on);
+    });
+    await this.page.goto(BASE + "/ua/shutdowns", { waitUntil: "domcontentloaded", timeout: 60000 });
+  }
+
+  /** Запрос к /ua/ajax из браузера. Защита сайта иногда отвечает «Request unsuccessful» —
+   *  тогда открываем страницу заново (как человек, нажавший «обновить») и пробуем ещё. */
+  private async browserAjax(body: string): Promise<any> {
+    let last: any;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (attempt) {
+        await this.loadPage();
+        for (let i = 0; i < 10; i++) { // дождаться, пока страница пройдёт проверку
+          const html = await this.page.content().catch(() => "");
+          const csrf = findCsrf(html);
+          if (csrf) { this.csrf = csrf; break; }
+          await new Promise((r) => setTimeout(r, 1000));
+        }
+      }
+      // свои запросы — после первого запроса самой страницы (не дольше 5 с)
+      await Promise.race([this.pageAjax, new Promise((r) => setTimeout(r, 5000))]);
+      let txt: string;
+      try {
+        txt = await this.page.evaluate(`(${JS_AJAX})(${JSON.stringify([BASE + "/ua/ajax", body, this.csrf])})`);
+      } catch (e: any) {
+        throw new SourceError(`ajax у браузері: ${e?.message || e}`);
+      }
+      try {
+        return parseAjax(txt);
+      } catch (e) {
+        last = e;
+        if (!/Request unsuccessful|Incapsula|Access denied/i.test(txt)) throw e; // не блокировка — повтор не поможет
+        console.log(`ДТЕК: запит заблоковано, відкриваю сторінку заново (спроба ${attempt + 2})`);
+      }
+    }
+    throw last;
   }
 
   private async httpAjax(body: string, csrf: string, cookies: string): Promise<any> {
@@ -287,13 +335,7 @@ export class Dtek {
         await this.openBrowser(); // запросы без браузера не прошли — открываем браузер
       }
     }
-    let txt: string;
-    try {
-      txt = await this.page.evaluate(`(${JS_AJAX})(${JSON.stringify([BASE + "/ua/ajax", body, this.csrf])})`);
-    } catch (e: any) {
-      throw new SourceError(`ajax у браузері: ${e?.message || e}`);
-    }
-    return parseAjax(txt);
+    return this.browserAjax(body);
   }
 
   async streets(force = false): Promise<Record<string, string[]>> {

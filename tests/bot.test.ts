@@ -430,6 +430,28 @@ const main = async () => {
   at(D2, 10, 35); m = await tick();
   assert.ok(!m.some((x) => x.text.includes("скасовано")), "обычная запись ушла — это не авария, сообщать нечего");
 
+  // ошибка из жизни: ДТЕК внёс аварию соседним домам («1/Б»), а «1/А» оставил без записи — света нет у всех.
+  // Дом «1» в другой очереди — его аварию не считаем.
+  HOUSES["с. Лиманка|вул. Перлинна"]["1/Б"] = { sub_type: "Аварійні ремонтні роботи", start_date: "10:37 10.12.2026", end_date: "19:08 10.12.2026", sub_type_reason: ["GPV5.1"] };
+  HOUSES["с. Лиманка|вул. Перлинна"]["1"] = { sub_type: "Аварійні ремонтні роботи", start_date: "09:00 10.12.2026", end_date: "12:00 10.12.2026", sub_type_reason: ["GPV2.2"] };
+  at(D2, 10, 39); m = await tick();
+  const near = m.find((x) => x.uid === "111" && x.text.includes("Аварія поруч з вами"));
+  assert.ok(near && near.text.includes("сусідніх будинків: <b>1/Б</b>") && near.text.includes("Орієнтовне відновлення: <b>10.12 о 19:08</b>") &&
+    !near.text.includes("<b>1, "), JSON.stringify(m.map((x) => x.text)));
+  assert.ok(m.some((x) => x.uid === "222" && x.text.includes("Аварія поруч з вами")), "всем, кто подписан на 1/А");
+  assert.ok(!m.some((x) => x.uid === "1010" && x.text.includes("Аварія поруч")), "у самого 1/Б нет записи «по соседству» — у него своя авария");
+  show("авария поруч", [near!]);
+  m = await say(111, "📊 Зараз");
+  assert.ok(to(m, 111).some((t) => t.includes("⚠️ Аварія поруч — ДТЕК показує її для буд. 1/Б, орієнтовно до 10.12 о 19:08")), to(m, 111).join("\n"));
+  at(D2, 10, 43); m = await tick(); // те же данные — второй раз не пишем
+  assert.ok(!m.some((x) => x.text.includes("Аварія поруч")), JSON.stringify(m.map((x) => x.text)));
+  HOUSES["с. Лиманка|вул. Перлинна"]["1/Б"] = { sub_type_reason: ["GPV5.1"] };
+  HOUSES["с. Лиманка|вул. Перлинна"]["1"] = { sub_type_reason: ["GPV2.2"] };
+  at(D2, 10, 47); m = await tick();
+  const nearOff = m.find((x) => x.uid === "111" && x.text.includes("Аварію поруч скасовано"));
+  assert.ok(nearOff && nearOff.text.includes("тривала 10 хв"), JSON.stringify(m.map((x) => x.text)));
+  assert.ok(DELETED.includes(near!.id!), "сообщение об аварии поруч заменяется отменой");
+
   // 27. Кнопка «🔍 Нема світла? Перевірити ДТЕК»: сразу на сайт
   const CHECK = "🔍 Нема світла? Перевірити ДТЕК";
   W.fact.data[ts(D2)] = { ...(W.fact.data[ts(D2)] || {}), "GPV5.1": hours([16, 17, 18]) };
@@ -442,7 +464,7 @@ const main = async () => {
   m = await say(2020, CHECK); // сразу ещё раз — сайт не дёргаем, всё и так свежее
   assert.equal(W.pages, 1);
   rep = m.filter((x) => x.uid === "2020").pop()!;
-  assert.ok(rep.text.includes("✅ Графік не змінився") && rep.text.includes("Аварій за адресою ДТЕК не показує"), rep.text);
+  assert.ok(rep.text.includes("✅ Графік не змінився") && rep.text.includes("Аварій за адресою і поруч ДТЕК не показує"), rep.text);
   show("кнопка: без изменений", [rep]);
   // график поменялся — сообщение «що змінилося» и ответ «графік змінився»
   W.fact.data[ts(D2)]["GPV5.1"] = hours([15, 16, 17, 18]); W.fact.update = "10.12.2026 10:58";

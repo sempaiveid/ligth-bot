@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 const CSRF = "csrf-XYZ";
 const FACT = { data: { "1765231200": { "GPV5.1": { "9": "no" } } }, update: "09.12.2026 08:00" };
 const seen: string[] = [];
+let blockNext = 0; // как на живом сайте: защита иногда отвечает на ajax заглушкой «Request unsuccessful»
 const srv = http.createServer((req, res) => {
   const cookies = req.headers.cookie || "";
   if (req.method === "GET") {
@@ -15,6 +16,8 @@ const srv = http.createServer((req, res) => {
     res.writeHead(200, { "content-type": "text/html; charset=utf-8", "set-cookie": "sess=abc; Path=/" });
     return res.end(`<html><head><meta name="csrf-token" content="${CSRF}"></head><body><script>var DisconSchedule={};
 DisconSchedule.fact = ${JSON.stringify(FACT)}
+fetch('/ua/ajax', {method: 'POST', body: 'method=getCekText', headers: {'X-CSRF-Token': '${CSRF}',
+  'Content-Type': 'application/x-www-form-urlencoded'}});
 </script></body></html>`);
   }
   let body = "";
@@ -22,6 +25,12 @@ DisconSchedule.fact = ${JSON.stringify(FACT)}
   req.on("end", () => {
     const f = Object.fromEntries(new URLSearchParams(body));
     const ok = req.headers["x-csrf-token"] === CSRF && cookies.includes("sess=abc");
+    if (f.method !== "getCekText" && blockNext > 0) {
+      blockNext--;
+      seen.push(`${f.method}:blocked`);
+      res.writeHead(403, { "content-type": "text/html" });
+      return res.end("<html>Request unsuccessful. Incapsula incident ID: 1-2</html>");
+    }
     seen.push(`${f.method}:${ok}`);
     res.writeHead(ok ? 200 : 419, { "content-type": "application/json" });
     if (!ok) return res.end('{"message":"CSRF"}');
@@ -46,6 +55,12 @@ srv.listen(0, async () => {
       const res = await resolveText(d, "Лиманка", "Перлинна", "1а");
       assert.deepEqual(res, { city: "с. Лиманка", street: "вул. Перлинна", house: "1/А" });
       console.log(`${mode}: ок за ${((Date.now() - t0) / 1000).toFixed(1)} с`, seen);
+      // защита заблокировала запрос — открываем страницу заново и повторяем
+      seen.length = 0; blockNext = 1;
+      const hs = await d.houses("с. Лиманка", "вул. Інша", true);
+      assert.ok(hs["1/А"], JSON.stringify(hs));
+      assert.deepEqual(seen.filter((x) => !x.startsWith("getCekText")), ["getHomeNum:blocked", "getHomeNum:true"]);
+      console.log("  блокировка → страница заново → ок", seen);
       // кэш в базе: второй клиент с той же базой берёт справочник и дома без сайта и без браузера
       const { MemoryStore } = await import("../lib/store");
       const store = new MemoryStore();

@@ -28,7 +28,7 @@ type User = {
   geo?: Resolved; // дом, найденный по геолокации, — ждёт «Да, это мой дом»
   geoStreet?: { city: string; street: string }; // улица по геолокации — ждём номер дома
 };
-type Addr = Resolved & { group: string | null; home: string };
+type Addr = Resolved & { group: string | null; home: string; near?: string };
 type State = {
   users: Record<string, User>; addrs: Record<string, Addr>; gsched: Record<string, Sched>;
   meta: Record<string, string>; sent: Record<string, string>; pending: Record<string, string[]>;
@@ -156,6 +156,48 @@ const emLine = (a: Addr) => {
   const [sub, , end] = a.home.split("|");
   return `⚠️ Аварійне відключення: ${esc(sub)}` + (end ? `, орієнтовно до ${esc(dtekTime(end))}` : "");
 };
+/** «1/А» → 1, «11/корп.4» → 11, «Б/Н» → null */
+const houseNo = (h: string) => { const m = String(h).match(/^\s*(\d+)/); return m ? Number(m[1]) : null; };
+const NEAR_HOUSES = 10; // «по соседству»: номера домов отличаются не больше чем на столько
+/**
+ * Аварии у соседей. ДТЕК вносит аварию не во все дома на линии: например, «1» и «3» с аварией, а «1/А» — без записи,
+ * хотя света нет у всех. Берём дома той же улицы и той же очереди с близкими номерами.
+ * Подпись: «тип|начало|конец|дом,дом».
+ */
+function nearSig(houses: Record<string, any>, a: Addr): string {
+  const mine = houseNo(a.house);
+  const found = new Map<string, string[]>();
+  for (const [h, rec] of Object.entries(houses || {})) {
+    if (h === a.house) continue;
+    const info = houseInfo(rec);
+    if (!info.subType || !isUnscheduled(info.subType)) continue;
+    if (a.group && info.groups.length && !info.groups.includes(a.group)) continue;
+    const n = houseNo(h);
+    if (mine !== null && (n === null || Math.abs(n - mine) > NEAR_HOUSES)) continue;
+    const k = [info.subType, info.start, info.end].join("|");
+    found.set(k, [...(found.get(k) || []), h]);
+  }
+  if (!found.size) return "";
+  // основная запись — у которой больше всего домов
+  const [k, hs] = [...found.entries()].sort((x, y) => y[1].length - x[1].length)[0];
+  const sorted = hs.sort((x, y) => (houseNo(x) ?? 1e9) - (houseNo(y) ?? 1e9) || x.localeCompare(y));
+  return `${k}|${sorted.join(",")}`;
+}
+const nearCore = (sig: string) => sig.split("|").slice(0, 3).join("|"); // без списка домов
+const nearHouses = (sig: string) => (sig.split("|")[3] || "").split(",").filter(Boolean);
+const housesList = (hs: string[]) => hs.length > 6 ? `${hs.slice(0, 6).join(", ")} та ще ${hs.length - 6}` : hs.join(", ");
+const nearActive = (a?: Addr) => !!a?.near && !homeUnscheduled(a);
+/** «⚠️ Аварія поруч: буд. 1, 3, орієнтовно до 19.12 о 09:08» */
+const nearLine = (a: Addr) => {
+  const [, , end] = a.near!.split("|");
+  return `⚠️ Аварія поруч — ДТЕК показує її для буд. ${esc(housesList(nearHouses(a.near!)))}` +
+    (end ? `, орієнтовно до ${esc(dtekTime(end))}` : "") + ". Для вашого будинку запису немає, але лінія, найімовірніше, спільна";
+};
+/** Строки про аварии по адресам (своя или у соседей). */
+const emLines = (st: State, addrs: string[]) => addrs.flatMap((aid) => {
+  const a = st.addrs[aid];
+  return homeUnscheduled(a) ? [emLine(a)] : nearActive(a) ? [nearLine(a)] : [];
+});
 const inWords = (ms: number) => (ms < 60000 ? "менше хвилини" : fmtDur(ms / 60000));
 
 // ================================================================ кнопки
@@ -305,7 +347,11 @@ function powerOnText(st: State, line: string, iv: { s: number; e: number }, tl: 
   const nxt = tl[idx + 1];
   if (nxt && nxt.k === "?" && nxt.s === e) lines.push(`🟡 Але до ${fmtEnd(nxt.e, parts(e).date)} можливе відключення`);
   lines.push(nextLine(tl, e, t));
-  for (const aid of addrs) if (homeUnscheduled(st.addrs[aid])) lines.push(`⚠️ Але ДТЕК показує за адресою: ${esc(st.addrs[aid].home.split("|")[0])}`);
+  for (const aid of addrs) {
+    const a = st.addrs[aid];
+    if (homeUnscheduled(a)) lines.push(`⚠️ Але ДТЕК показує за адресою: ${esc(a.home.split("|")[0])}`);
+    else if (nearActive(a)) lines.push(`⚠️ Але ДТЕК показує аварію поруч (буд. ${esc(housesList(nearHouses(a.near!)))})`);
+  }
   return lines.join("\n");
 }
 
@@ -319,7 +365,7 @@ function statusText(st: State, uid: string, t: number): string {
     lines.push(cur ? `🔴 <b>Світла немає</b> за графіком до <b>${fmtEnd(cur.e, today(t))}</b> · ще ${inWords(cur.e - t)}`
       : "🟢 <b>Світло є</b> за графіком");
     lines.push(nextLine(tl, cur ? cur.e : t, t));
-    for (const aid of info.addrs) if (homeUnscheduled(st.addrs[aid])) lines.push(emLine(st.addrs[aid]));
+    lines.push(...emLines(st, info.addrs));
   }
   if (!Object.keys(ug).length) lines.push("", howTo(true));
   const foot: string[] = [];
@@ -359,7 +405,7 @@ async function morningText(ctx: Ctx, uid: string, t: number, withBar = false): P
   for (const [g, info] of Object.entries(userGroups(st, uid))) {
     const slots = st.gsched[g]?.[day];
     const lines = [groupLine(g, info.labels), nowStatus(st, g, t), withBar && slots ? bar(slots) : "", dayQuote(slots)];
-    for (const aid of info.addrs) if (homeUnscheduled(st.addrs[aid])) lines.push(emLine(st.addrs[aid]));
+    lines.push(...emLines(st, info.addrs));
     out.push(lines.filter(Boolean).join("\n"));
   }
   out.push(await weatherText(ctx.store, userCity(st, uid), day, p.h));
@@ -868,9 +914,10 @@ async function refreshAddresses(ctx: Ctx) {
   for (const aid of [...used].sort()) {
     const a = st.addrs[aid];
     if (!a) continue;
-    let rec: any;
+    let rec: any, street: Record<string, any>;
     try {
-      rec = (await ctx.dtek.houses(a.city, a.street, true))[a.house];
+      street = await ctx.dtek.houses(a.city, a.street, true);
+      rec = street[a.house];
     } catch (e: any) {
       console.log("дома:", String(e?.message || e).slice(0, 200));
       return;
@@ -908,6 +955,32 @@ async function refreshAddresses(ctx: Ctx) {
       }
       if (text) for (const uid of addrUsers(st, aid)) await ctx.put(uid, `addr:${aid}`, text);
       a.home = sig; changed = true;
+    }
+    // авария у соседей, когда по своему дому записи нет
+    const near = homeUnscheduled(a) ? "" : nearSig(street, a);
+    const prevNear = a.near || "";
+    if (near !== prevNear) {
+      if (nearCore(near) !== nearCore(prevNear) && !homeUnscheduled(a)) {
+        const where = `📍 ${esc(addrLabel(a))}` + (a.group ? `\n🔢 Черга: <b>${showGroup(a.group)}</b>` : "");
+        let text = "";
+        if (near) {
+          const [sub, start, end] = near.split("|");
+          text = `⚠️ <b>${prevNear ? "Аварія поруч: нові дані" : "Аварія поруч з вами"}</b>\n\n${where}\n\n` +
+            `ДТЕК показує аварійне відключення для сусідніх будинків: <b>${esc(housesList(nearHouses(near)))}</b>.\n` +
+            `Для вашого будинку окремого запису немає, але лінія, найімовірніше, спільна — якщо світла нема, це воно.\n\n` +
+            (start ? `🕒 Початок: <b>${esc(dtekTime(start))}</b>\n` : "") +
+            (end ? `🔌 Орієнтовне відновлення: <b>${esc(dtekTime(end))}</b>\n` : "") +
+            `\nℹ️ Причина: ${esc(sub)}`;
+        } else {
+          const ps = prevNear.split("|")[1];
+          const lasted = dtekMs(ps) ? ` · тривала ${fmtDur(Math.max(1, (now() - dtekMs(ps)!) / 60000))}` : "";
+          text = `✅ <b>Аварію поруч скасовано</b>\n\n${where}\n\n` +
+            `ДТЕК більше не показує аварійних записів у сусідніх будинках${lasted}.`;
+        }
+        for (const uid of addrUsers(st, aid)) await ctx.put(uid, `addr:${aid}`, text);
+      }
+      if (near) a.near = near; else delete a.near;
+      changed = true;
     }
     if (changed) await ctx.saveAddr(aid);
   }
@@ -1116,9 +1189,10 @@ async function checkNow(ctx: Ctx, uid: string) {
     const cur = currentOff(st, g, t);
     lines.push(cur ? `🔴 За графіком зараз відключення до <b>${fmtEnd(cur.e, td)}</b> — світла й не має бути`
       : "🟢 За графіком світло зараз <b>має бути</b>");
-    let em = false;
-    for (const aid of info.addrs) if (homeUnscheduled(st.addrs[aid])) { lines.push(emLine(st.addrs[aid])); em = true; }
-    if (info.addrs.length && !em) lines.push("✅ Аварій за адресою ДТЕК не показує");
+    const ems = emLines(st, info.addrs);
+    const em = ems.length > 0;
+    lines.push(...ems);
+    if (info.addrs.length && !em) lines.push("✅ Аварій за адресою і поруч ДТЕК не показує");
     if (!cur && !em) {
       lines.push("<i>Якщо світла все одно немає — найімовірніше, аварія, яку ДТЕК ще не вніс на сайт. " +
         "Я перевіряю сайт кожні 15 хвилин і напишу, щойно вона з'явиться.</i>");
