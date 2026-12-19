@@ -162,7 +162,9 @@ export class Dtek {
     out.jquery = await run("typeof jQuery");
     out.ajaxSetup = await run("typeof jQuery !== 'undefined' ? JSON.stringify(Object.keys(jQuery.ajaxSettings.headers || {})) : null");
     const short = (t: any) => typeof t === "string" ? pageSummary(t).slice(0, 200) : t;
-    out.fetch = short(await run(`(${JS_AJAX})(${JSON.stringify([BASE + "/ua/ajax", body, this.csrf])})`));
+    const first = await run(`(${JS_AJAX})(${JSON.stringify([BASE + "/ua/ajax", body, this.csrf])})`);
+    out.fetch = short(first);
+    try { out.data = JSON.parse(first).data; } catch { /* не JSON */ }
     out.jq = short(await run(`new Promise((res) => {
       if (typeof jQuery === 'undefined') return res('no jQuery');
       jQuery.ajax({url: '/ua/ajax', type: 'POST', data: ${JSON.stringify(body)}, dataType: 'text',
