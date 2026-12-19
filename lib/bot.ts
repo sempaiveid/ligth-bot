@@ -28,7 +28,11 @@ type User = {
   geo?: Resolved; // дом, найденный по геолокации, — ждёт «Да, это мой дом»
   geoStreet?: { city: string; street: string }; // улица по геолокации — ждём номер дома
 };
-type Addr = Resolved & { group: string | null; home: string; near?: string };
+type Addr = Resolved & {
+  group: string | null; home: string; near?: string;
+  /** Запись об аварии пропала уже после орієнтовного часу — ремонт мог и не закончиться. */
+  gone?: { near: boolean; end: string; houses: string[]; at: number };
+};
 type State = {
   users: Record<string, User>; addrs: Record<string, Addr>; gsched: Record<string, Sched>;
   meta: Record<string, string>; sent: Record<string, string>; pending: Record<string, string[]>;
@@ -187,6 +191,22 @@ function nearSig(houses: Record<string, any>, a: Addr): string {
   const sorted = hs.sort((x, y) => (houseNo(x) ?? 1e9) - (houseNo(y) ?? 1e9) || x.localeCompare(y));
   return `${k}|${sorted.join(",")}`;
 }
+/** Орієнтовний час відновлення уже прошёл (с запасом 10 минут). */
+const expired = (end: string) => { const ms = dtekMs(end); return !!ms && now() >= ms - 10 * 60000; };
+/** Запись пропала после орієнтовного часу: не «скасовано», а «ДТЕК зняв запис — проверь, есть ли свет». */
+const emGoneText = (where: string, end: string, houses: string[] = []) =>
+  `ℹ️ <b>ДТЕК прибрав запис про аварію${houses.length ? " поруч" : ""}</b>\n\n${where}\n\n` +
+  `Орієнтовний час відновлення (${esc(dtekTime(end))}) минув, і запису${houses.length ? ` для буд. ${esc(housesList(houses))}` : ""} більше немає. ` +
+  "Це не завжди означає, що ремонт закінчили.\n\n" +
+  "Світло є — все гаразд. Якщо ні — аварію, найімовірніше, ще не усунули, а ДТЕК не оновив дані: " +
+  "натисни «🔍 Нема світла? Перевірити ДТЕК», і я напишу, щойно з'явиться новий запис.";
+/** Для кнопки проверки: недавняя авария, запись о которой ДТЕК снял после орієнтовного часу. */
+const goneLine = (a?: Addr) => {
+  if (!a?.gone || now() - a.gone.at > 24 * 3600e3) return "";
+  const what = a.gone.near ? `аварію поруч (буд. ${esc(housesList(a.gone.houses))})` : "аварію за адресою";
+  return `ℹ️ ДТЕК показував ${what} орієнтовно до ${esc(dtekTime(a.gone.end))}, а потім просто прибрав запис. ` +
+    "Якщо світла досі нема — схоже, її ще не усунули";
+};
 const nearCore = (sig: string) => sig.split("|").slice(0, 3).join("|"); // без списка домов
 const nearHouses = (sig: string) => (sig.split("|")[3] || "").split(",").filter(Boolean);
 const housesList = (hs: string[]) => hs.length > 6 ? `${hs.slice(0, 6).join(", ")} та ще ${hs.length - 6}` : hs.join(", ");
@@ -1031,12 +1051,18 @@ async function refreshAddresses(ctx: Ctx) {
           (info.end ? `🔌 Орієнтовне відновлення: <b>${esc(dtekTime(info.end))}</b>\n` : "") +
           `\nℹ️ Причина: ${esc(info.subType)}`;
       } else if (wasEm) {
-        // запись про аварию пропала или ДТЕК заменил её обычной «за графіком» — аварии больше нет
-        const [, ps] = prev.split("|");
-        const lasted = dtekMs(ps) ? ` · тривало ${fmtDur(Math.max(1, (now() - dtekMs(ps)!) / 60000))}` : "";
-        text = `✅ <b>Аварійне відключення скасовано</b>\n\n${where}\n\n` +
-          `ДТЕК більше не показує аварійний запис${lasted}.` + (sig ? "\nДалі — за звичайним графіком." : "");
+        // запись про аварию пропала или ДТЕК заменил её обычной «за графіком»
+        const [, ps, pe] = prev.split("|");
+        if (expired(pe)) {
+          text = emGoneText(where, pe);
+          a.gone = { near: false, end: pe, houses: [], at: now() };
+        } else {
+          const lasted = dtekMs(ps) ? ` · тривало ${fmtDur(Math.max(1, (now() - dtekMs(ps)!) / 60000))}` : "";
+          text = `✅ <b>Аварійне відключення скасовано</b>\n\n${where}\n\n` +
+            `ДТЕК більше не показує аварійний запис${lasted}.` + (sig ? "\nДалі — за звичайним графіком." : "");
+        }
       }
+      if (isEm) delete a.gone;
       if (text) for (const uid of addrUsers(st, aid)) await ctx.put(uid, `addr:${aid}`, text);
       a.home = sig; changed = true;
     }
@@ -1056,14 +1082,19 @@ async function refreshAddresses(ctx: Ctx) {
             (end ? `🔌 Орієнтовне відновлення: <b>${esc(dtekTime(end))}</b>\n` : "") +
             `\nℹ️ Причина: ${esc(sub)}`;
         } else {
-          const ps = prevNear.split("|")[1];
-          const lasted = dtekMs(ps) ? ` · тривала ${fmtDur(Math.max(1, (now() - dtekMs(ps)!) / 60000))}` : "";
-          text = `✅ <b>Аварію поруч скасовано</b>\n\n${where}\n\n` +
-            `ДТЕК більше не показує аварійних записів у сусідніх будинках${lasted}.`;
+          const [, ps, pe] = prevNear.split("|");
+          if (expired(pe)) {
+            text = emGoneText(where, pe, nearHouses(prevNear));
+            a.gone = { near: true, end: pe, houses: nearHouses(prevNear), at: now() };
+          } else {
+            const lasted = dtekMs(ps) ? ` · тривала ${fmtDur(Math.max(1, (now() - dtekMs(ps)!) / 60000))}` : "";
+            text = `✅ <b>Аварію поруч скасовано</b>\n\n${where}\n\n` +
+              `ДТЕК більше не показує аварійних записів у сусідніх будинках${lasted}.`;
+          }
         }
         for (const uid of addrUsers(st, aid)) await ctx.put(uid, `addr:${aid}`, text);
       }
-      if (near) a.near = near; else delete a.near;
+      if (near) { a.near = near; delete a.gone; } else delete a.near;
       changed = true;
     }
     if (changed) await ctx.saveAddr(aid);
@@ -1340,7 +1371,10 @@ async function checkNow(ctx: Ctx, uid: string) {
     const ems = emLines(st, info.addrs);
     const em = ems.length > 0;
     lines.push(...ems);
-    if (info.addrs.length && !em) lines.push("✅ Аварій за адресою і поруч ДТЕК не показує");
+    if (info.addrs.length && !em) {
+      lines.push("✅ Аварій за адресою і поруч ДТЕК зараз не показує");
+      if (!cur) lines.push(...info.addrs.map((aid) => goneLine(st.addrs[aid])).filter(Boolean));
+    }
     if (!info.addrs.length) lines.push(...areaLines(st, uid, g, t));
     if (!cur && !em) {
       lines.push("<i>Якщо світла все одно немає — найімовірніше, аварія, яку ДТЕК ще не вніс на сайт. " +

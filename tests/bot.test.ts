@@ -483,7 +483,7 @@ const main = async () => {
   m = await say(2020, CHECK); // сразу ещё раз — сайт не дёргаем, всё и так свежее
   assert.equal(W.pages, 1);
   rep = m.filter((x) => x.uid === "2020").pop()!;
-  assert.ok(rep.text.includes("✅ Графік не змінився") && rep.text.includes("Аварій за адресою і поруч ДТЕК не показує"), rep.text);
+  assert.ok(rep.text.includes("✅ Графік не змінився") && rep.text.includes("Аварій за адресою і поруч ДТЕК зараз не показує"), rep.text);
   show("кнопка: без изменений", [rep]);
   // график поменялся — сообщение «що змінилося» и ответ «графік змінився»
   W.fact.data[ts(D2)]["GPV5.1"] = hours([15, 16, 17, 18]); W.fact.update = "10.12.2026 10:58";
@@ -510,6 +510,22 @@ const main = async () => {
   // кнопка «🔍 Перевірити на сайті ДТЕК» под «Зараз»
   m = await say(2020, "📊 Зараз");
   assert.ok(JSON.stringify(m[0].markup).includes('"check"'), "под «Зараз» — кнопка проверки");
+
+  // ошибка из жизни: ДТЕК снял запись об аварии, когда прошёл орієнтовний час, а света так и нет.
+  // Это не «скасовано», а «ДТЕК прибрав запис», и кнопка проверки потом об этом напоминает.
+  HOUSES["с. Лиманка|вул. Перлинна"]["1/Б"] = { sub_type: "Аварійні ремонтні роботи", start_date: "11:00 10.12.2026", end_date: "11:30 10.12.2026", sub_type_reason: ["GPV5.1"] };
+  at(D2, 11, 26); m = await tick();
+  assert.ok(m.some((x) => x.uid === "2020" && x.text.includes("Аварія поруч з вами")), JSON.stringify(m.map((x) => [x.uid, x.text.slice(0, 50)])));
+  HOUSES["с. Лиманка|вул. Перлинна"]["1/Б"] = { sub_type_reason: ["GPV6.1"] };
+  at(D2, 11, 45); m = await tick();
+  const gone = m.find((x) => x.uid === "2020" && x.text.includes("ДТЕК прибрав запис про аварію поруч"));
+  assert.ok(gone && gone.text.includes("Орієнтовний час відновлення (10.12 о 11:30) минув") && !gone.text.includes("скасовано"),
+    JSON.stringify(m.map((x) => [x.uid, x.text.slice(0, 60)])));
+  show("запись об аварии сняли после орієнтовного часу", [gone!]);
+  at(D2, 11, 50); m = await say(2020, CHECK);
+  rep = m.filter((x) => x.uid === "2020").pop()!;
+  assert.ok(rep.text.includes("ДТЕК показував аварію поруч (буд. 1/Б) орієнтовно до 10.12 о 11:30, а потім просто прибрав запис"), rep.text);
+  show("кнопка после снятой записи", [rep]);
 
   // 28. /admin — статистика только владельцу (первый, кто нажал /start)
   const ownerId = await store.hget("meta", "owner");
