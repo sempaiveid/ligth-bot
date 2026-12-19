@@ -139,7 +139,7 @@ export class Dtek {
         .filter((s) => s && (s.startsWith("/") || s.includes("dtek-oem")) && !/libs\.js|jquery|yii|Incapsula/.test(s));
       const inl = [...document.querySelectorAll("script:not([src])")].map((s) => s.textContent || "");
       out.inline = [];
-      for (const t of inl) for (const re of [/getHomeNum/g, /ajaxUrl|\/ajax/g, /csrf/gi]) {
+      for (const t of inl) for (const re of [/getHomeNum/g, /ajaxUrl|[/]ajax/g]) {
         let m; let n = 0;
         while ((m = re.exec(t)) && n < 2) { out.inline.push(t.slice(Math.max(0, m.index - 200), m.index + 300)); n++; }
       }
@@ -148,8 +148,8 @@ export class Dtek {
         try {
           const t = await (await fetch(src)).text();
           const hits = [];
-          out.methods = [...new Set([...(out.methods || []), ...[...t.matchAll(/["'](get[A-Z]\w+)["']/g)].map((m) => m[1])])];
-          for (const re of [/getHomeNum/g, /getStreets/g, /DisconSchedule\.ajax|ajax\s*[:=]/g]) {
+          out.methods = [...new Set([...(out.methods || []), ...[...t.matchAll(/["'](get[A-Z][A-Za-z0-9_]+)["']/g)].map((m) => m[1])])];
+          for (const re of [/getHomeNum/g, /getStreets/g, /DisconSchedule[.]ajax|ajax *[:=]/g]) {
             let m; let n = 0;
             while ((m = re.exec(t)) && n < 3) { hits.push(t.slice(Math.max(0, m.index - 120), m.index + 160)); n++; }
           }
