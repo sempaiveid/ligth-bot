@@ -1,3 +1,4 @@
+import { cpuInfo, recordUsage } from "@/lib/usage";
 import { checkSecret } from "@/lib/bot";
 import { Dtek } from "@/lib/dtek";
 import { renderCard } from "@/lib/card";
@@ -102,6 +103,8 @@ export async function GET(req: Request) {
     out.meta = Object.fromEntries(Object.entries(meta || {}).filter(([k]) => !/token|secret|owner/i.test(k)));
     const g = q.get("group");
     out.gsched = g ? JSON.parse(gs?.[g] || "null") : Object.keys(gs || {});
+    out.usage = await store.hgetall("usage");
+    out.cpu = cpuInfo(out.usage, Date.now());
   }
   if (q.has("addrs")) {
     // адреса подписчиков: что записано в базе и что сейчас показывает ДТЕК по дому
@@ -133,5 +136,6 @@ export async function GET(req: Request) {
       out.card = { ok: false, error: String(e?.message || e) };
     }
   }
+  await recordUsage(getStore(), Date.now()); // диагностика тоже тратит лимит Vercel
   return Response.json(out);
 }

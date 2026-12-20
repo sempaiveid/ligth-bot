@@ -13,6 +13,7 @@ import {
 import { getStore, type Store } from "./store";
 import { CAPTION_MAX, deleteMsgs, makeSender, tgSoft, visibleLen, type Sender, type SendOpts } from "./telegram";
 import { addDays, diffDays, hhmm, localToMs, now, parts, today } from "./time";
+import { cpuInfo, MODE_NAME, oldUsageFields, recordUsage, siteGap, type CpuInfo, type CpuMode } from "./usage";
 import { prewarmCard, renderCard, type CardData } from "./card";
 import { warmWeather, weatherInfo, weatherText } from "./weather";
 import { renderWeatherCard } from "./wxcard";
@@ -38,6 +39,7 @@ type State = {
   meta: Record<string, string>; sent: Record<string, string>; pending: Record<string, string[]>;
   msgs: Record<string, Record<string, number[]>>; // uid → слот → id сообщений бота (чтобы убирать старые)
   area: Record<string, string>; // «c:<нас. пункт>» → аварии на известных улицах; «u:<uid>:<черга>» → что уже сообщили
+  usage: Record<string, string>; // «d:<дата>» → мс процессора за день (лимиты Vercel)
 };
 /** Авария на улице: дома с одинаковой записью ДТЕК. */
 type AreaItem = { street: string; houses: string[]; sub: string; start: string; end: string; groups: string[] };
@@ -51,12 +53,12 @@ const parseAll = <T>(h: Record<string, string>): Record<string, T> => {
 };
 
 async function loadState(store: Store): Promise<State> {
-  const all = await store.hgetallMany(["users", "addrs", "gsched", "meta", "sent", "pending", "msgs", "area"]);
-  const { users, addrs, gsched, meta, sent, pending, msgs, area } = all;
+  const all = await store.hgetallMany(["users", "addrs", "gsched", "meta", "sent", "pending", "msgs", "area", "usage"]);
+  const { users, addrs, gsched, meta, sent, pending, msgs, area, usage } = all;
   return {
     users: parseAll<User>(users), addrs: parseAll<Addr>(addrs), gsched: parseAll<Sched>(gsched),
     meta: meta || {}, sent: sent || {}, pending: parseAll<string[]>(pending), msgs: parseAll<Record<string, number[]>>(msgs),
-    area: area || {},
+    area: area || {}, usage: usage || {},
   };
 }
 
@@ -109,7 +111,7 @@ class Ctx {
   saveUser = (uid: string) => this.store.hset("users", { [uid]: JSON.stringify(this.st.users[uid]) });
   saveAddr = (aid: string) => this.store.hset("addrs", { [aid]: JSON.stringify(this.st.addrs[aid]) });
   saveGroup = (g: string) => this.store.hset("gsched", { [g]: JSON.stringify(this.st.gsched[g]) });
-  owner = async (text: string) => { if (this.st.meta.owner) await this.send(this.st.meta.owner, text); };
+  owner = async (text: string, opts?: SendOpts) => { if (this.st.meta.owner) await this.send(this.st.meta.owner, text, opts); };
 }
 
 const esc = (s: string) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -546,6 +548,11 @@ function adminText(st: State, t: number): string {
   ];
   if (fail) lines.push(`❌ Невдалих поспіль: <b>${fail}</b>` + (st.meta.last_err ? `\n<i>${esc(String(st.meta.last_err).slice(0, 160))}</i>` : ""));
   if (st.meta.last_update) lines.push(`🔄 ДТЕК оновлював графік: ${esc(updWhen(st.meta.last_update, td))}`);
+  const cpu = cpuInfo(st.usage, t);
+  lines.push("", "⚙️ <b>Ліміти Vercel</b> (4 год процесора на місяць)",
+    `Сьогодні: <b>${fmtCpu(cpu.todayMs)}</b> з норми ${fmtCpu(cpu.dayBudgetMs)} · за 30 днів: ${fmtCpu(cpu.last30Ms)}`,
+    `Режим: ${MODE_NAME[cpu.mode]}`,
+    "<i>Це оцінка бота; точні цифри — Vercel → Usage.</i>");
   lines.push("", "👤 <b>Хто користується</b>");
   users.slice(0, 30).forEach(([uid, u], i) => {
     const subs = (u.subs || []).map((x) => esc(subLabel(st, x))).join("; ") || "<i>без адрес</i>";
@@ -1332,7 +1339,29 @@ async function refreshFromSite(ctx: Ctx, t: number): Promise<boolean> {
   return false;
 }
 
-const NIGHT_REFRESH_MIN = 29;
+/** В ближайшие 20 минут у какой-то очереди подписчиков включение или отключение — свежий график нужен сейчас. */
+function soonSwitch(st: State, t: number): boolean {
+  for (const g of usedGroups(st)) {
+    for (const x of timeline(st.gsched[g] || {})) {
+      if ((x.s > t && x.s - t <= 20 * 60000) || (x.e > t && x.e - t <= 20 * 60000)) return true;
+    }
+  }
+  return false;
+}
+
+/** Режим расхода сменился — сказать владельцу (один раз на смену). */
+async function cpuModeChanged(ctx: Ctx, cpu: CpuInfo) {
+  const prev = (ctx.st.meta.cpu_mode || "roomy") as CpuMode;
+  if (prev === cpu.mode) return;
+  ctx.st.meta.cpu_mode = cpu.mode;
+  await ctx.store.hset("meta", { cpu_mode: cpu.mode });
+  const rank: Record<CpuMode, number> = { roomy: 0, normal: 1, eco: 2, strict: 3 };
+  const worse = rank[cpu.mode] > rank[prev];
+  await ctx.owner(`${worse ? "⚙️" : "✅"} <b>Ліміти Vercel:</b> режим «${MODE_NAME[cpu.mode]}».\n` +
+    `Сьогодні витрачено ${fmtCpu(cpu.todayMs)} процесора з норми ${fmtCpu(cpu.dayBudgetMs)} на день` +
+    (worse ? " — частоту перевірок сайту зменшено, щоб безкоштовного ліміту вистачило на місяць." : "."), { quiet: true });
+}
+const fmtCpu = (ms: number) => ms >= 3600e3 ? `${(ms / 3600e3).toFixed(1)} год` : ms >= 60000 ? `${(ms / 60000).toFixed(1)} хв` : `${Math.round(ms / 1000)} с`;
 
 /** Дома всех улиц подписчиков — одним заходом, пока браузер открыт. Ошибки запоминаем, чтобы не открывать его снова. */
 async function prefetchHouses(ctx: Ctx) {
@@ -1360,7 +1389,8 @@ async function checkNow(ctx: Ctx, uid: string) {
     Object.assign(ctx.st, await loadState(ctx.store)); // после ожидания — свежие данные из базы
     const t = now();
     for (const g of Object.keys(userGroups(ctx.st, uid))) before[g] = JSON.stringify(ctx.st.gsched[g] || {});
-    const recent = !!ctx.st.meta.fact_at && t - Number(ctx.st.meta.fact_at) < 2 * 60000; // только что смотрели — не дёргаем сайт
+    const fresh = cpuInfo(ctx.st.usage, t).mode === "strict" ? 10 : 2; // при перерасходе лимита — не чаще раза в 10 минут
+    const recent = !!ctx.st.meta.fact_at && t - Number(ctx.st.meta.fact_at) < fresh * 60000; // только что смотрели — не дёргаем сайт
     // сайт блокирует бота, и последняя попытка была только что — не ждём ещё раз, отвечаем по последнему графику
     const blocked = Number(ctx.st.meta.fail || 0) > 0 && t - Number(ctx.st.meta.last_tick || 0) < 5 * 60000;
     if (blocked) ok = false;
@@ -1416,9 +1446,13 @@ export async function tick(opts: { force?: boolean; morningNow?: boolean; store?
   const report: Record<string, any> = { users: Object.keys(st.users).length };
   try {
     await store.hset("meta", { last_tick: String(t) });
-    // ночью (00:00–06:00) сайт проверяем раз в полчаса, а не каждые 15 минут — экономия бесплатных лимитов Vercel
-    const gap = parts(t).h < 6 ? NIGHT_REFRESH_MIN : REFRESH_MIN;
-    const stale = !st.meta.fact_at || t - Number(st.meta.fact_at) >= gap * 60000;
+    // Как часто ходить на сайт — по расходу процессора (бесплатный лимит Vercel) и по тому, скоро ли включение/отключение
+    const cpu = cpuInfo(st.usage, t);
+    report.cpu = cpu.mode;
+    await cpuModeChanged(ctx, cpu);
+    const { gap, events } = siteGap(cpu.mode, parts(t).h < 6);
+    const age = st.meta.fact_at ? t - Number(st.meta.fact_at) : Infinity;
+    const stale = age >= Math.max(gap, REFRESH_MIN) * 60000 || (events && age >= 10 * 60000 && soonSwitch(st, t));
     if ((Object.keys(st.users).length && stale) || opts.force) {
       if (await refreshFromSite(ctx, t)) report.source = ctx.dtek.name;
       else report.error = ctx.dtek.err;
@@ -1442,8 +1476,11 @@ export async function tick(opts: { force?: boolean; morningNow?: boolean; store?
     for (const c of cities) await warmWeather(store, c, today(t));
     report.groups = [...usedGroups(st)].map(showGroup);
     report.sent = ctx.log.length;
+    const old = oldUsageFields(st.usage, t);
+    if (old.length) await store.hdel("usage", ...old);
   } finally {
     await ctx.dtek.close();
+    await recordUsage(store, t);
     await store.unlock("tick");
   }
   return { ok: true, ...report };
@@ -1465,6 +1502,7 @@ export async function handleWebhook(update: any, store: Store = getStore()) {
     await sendDue(ctx, now()); // дубликатов не будет: каждое событие «застолблено» в базе
   } finally {
     await ctx.dtek.close();
+    await recordUsage(store, now());
   }
   await typing;
   console.log(`ответ за ${Date.now() - t0} мс (база ${dbMs} мс)`);

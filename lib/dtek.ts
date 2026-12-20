@@ -1,3 +1,4 @@
+import { addBrowserMs } from "./usage";
 import { BASE, UA } from "./config";
 import type { Store } from "./store";
 
@@ -104,6 +105,7 @@ export class Dtek {
   private cookies = "";
   private browser: any = null;
   private page: any = null;
+  private browserAt = 0; // когда запустили Chromium — для учёта процессора
   /** Свой первый запрос страницы к /ua/ajax ответил — после этого защита сайта пропускает и наши. */
   private pageAjax: Promise<void> | null = null;
   private streetsCache: Record<string, string[]> | null = null;
@@ -236,6 +238,7 @@ export class Dtek {
       args = [...chromium.args, "--disable-blink-features=AutomationControlled"];
     }
     this.browser = await puppeteer.launch({ args, executablePath, headless: "shell" });
+    this.browserAt = Date.now();
     this.page = await this.browser.newPage();
     await this.page.setUserAgent(UA);
     await this.page.setExtraHTTPHeaders({ "Accept-Language": "uk-UA,uk;q=0.9" });
@@ -413,6 +416,8 @@ export class Dtek {
     try {
       await this.browser?.close();
     } catch { /* уже закрыт */ }
+    if (this.browserAt) addBrowserMs(Date.now() - this.browserAt);
+    this.browserAt = 0;
     this.browser = null;
     this.page = null;
   }

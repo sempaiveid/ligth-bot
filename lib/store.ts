@@ -13,6 +13,8 @@ export interface Store {
   hget(key: string, field: string): Promise<string | null>;
   hset(key: string, values: Record<string, string>): Promise<void>;
   hsetnx(key: string, field: string, value: string): Promise<boolean>;
+  /** Прибавить к числу в поле (атомарно); возвращает новое значение. */
+  hincrby(key: string, field: string, by: number): Promise<number>;
   hdel(key: string, ...fields: string[]): Promise<void>;
   lock(key: string, seconds: number): Promise<boolean>;
   unlock(key: string): Promise<void>;
@@ -44,6 +46,9 @@ class UpstashStore implements Store {
   async hsetnx(key: string, field: string, value: string) {
     return (await this.r.hsetnx(P + key, field, value)) === 1;
   }
+  async hincrby(key: string, field: string, by: number) {
+    return Number(await this.r.hincrby(P + key, field, Math.round(by)));
+  }
   async hdel(key: string, ...fields: string[]) {
     if (fields.length) await this.r.hdel(P + key, ...fields);
   }
@@ -71,6 +76,11 @@ export class MemoryStore implements Store {
     if (this.h(key).has(field)) return false;
     this.h(key).set(field, value);
     return true;
+  }
+  async hincrby(key: string, field: string, by: number) {
+    const v = Number(this.h(key).get(field) || 0) + Math.round(by);
+    this.h(key).set(field, String(v));
+    return v;
   }
   async hdel(key: string, ...fields: string[]) { for (const f of fields) this.h(key).delete(f); }
   async lock(key: string) { if (this.locks.has(key)) return false; this.locks.add(key); return true; }
@@ -115,6 +125,13 @@ abstract class SqlStore implements Store {
   async hsetnx(key: string, field: string, value: string) {
     const rows = await this.run("insert into svet_kv (k, f, v) values ($1, $2, $3) on conflict do nothing returning 1", [key, field, value]);
     return rows.length > 0;
+  }
+  async hincrby(key: string, field: string, by: number) {
+    const rows = await this.run(
+      `insert into svet_kv (k, f, v) values ($1, $2, $3::bigint::text)
+       on conflict (k, f) do update set v = (coalesce(nullif(svet_kv.v, '')::bigint, 0) + $3::bigint)::text returning v`,
+      [key, field, Math.round(by)]);
+    return Number((rows[0] as any)?.v || 0);
   }
   async hdel(key: string, ...fields: string[]) {
     if (fields.length) await this.run("delete from svet_kv where k = $1 and f = any($2::text[])", [key, fields]);

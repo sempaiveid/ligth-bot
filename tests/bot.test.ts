@@ -2,6 +2,7 @@
 process.env.DTEK_BASE = "https://dtek.test";
 process.env.TELEGRAM_BOT_TOKEN = "fake";
 process.env.CRON_SECRET = "s3cret";
+process.env.CPU_USAGE_OFF = "1"; // процессор самого теста не считаем — расход подставляем вручную
 import assert from "node:assert/strict";
 
 const SENT: { uid: string; text: string; silent: boolean; markup?: any; photos?: number; png?: Blob; id?: number }[] = [];
@@ -537,6 +538,33 @@ const main = async () => {
   assert.equal(W.pages, 2, "через 30 минут — проверка");
   at(D3, 7, 2); await tick(); at(D3, 7, 17); await tick();
   assert.equal(W.pages, 4, "утром снова каждые 15 минут");
+
+  // перерасход лимита Vercel: бот сам реже ходит на сайт и говорит об этом владельцу
+  const owner = (await store.hget("meta", "owner"))!;
+  assert.equal(await store.hincrby("usage", "d:test", 5), 5);
+  assert.equal(await store.hincrby("usage", "d:test", 2.4), 7, "счётчик в базе прибавляет атомарно");
+  await store.hdel("usage", "d:test");
+  await store.hset("usage", { [`d:${D3}`]: String(20 * 60000) }); // 20 минут процессора за утро при норме 5 в день
+  at(D3, 9, 2); W.pages = 0; m = await tick();
+  assert.equal(W.pages, 0, "суровый режим: прошло меньше 2 часов с проверки — сайт не трогаем");
+  const cpuMsg = m.find((x) => x.uid === owner && x.text.includes("Ліміти Vercel"));
+  assert.ok(cpuMsg && cpuMsg.text.includes("суворий") && cpuMsg.text.includes("20.0 хв"), JSON.stringify(m.map((x) => x.text.slice(0, 80))));
+  assert.ok(!m.some((x) => x.uid !== owner && x.text.includes("Ліміти")), "остальным — ничего");
+  show("перерасход лимита", [cpuMsg!]);
+  at(D3, 9, 20); m = await tick();
+  assert.equal(W.pages, 1, "через 2 часа — проверка");
+  m = await say(Number(owner), "/admin");
+  assert.ok(m[0].text.includes("Ліміти Vercel") && m[0].text.includes("Сьогодні: <b>20.0 хв</b> з норми 5.0 хв"), m[0].text);
+  await store.hdel("usage", `d:${D3}`);
+  at(D3, 9, 32); m = await tick();
+  assert.ok(m.some((x) => x.uid === owner && x.text.includes("✅ <b>Ліміти Vercel:</b> режим «звичайний")), JSON.stringify(m.map((x) => x.text.slice(0, 80))));
+  // режимы по темпу расхода
+  const { cpuInfo } = await import("../lib/usage");
+  const noon = localToMs(D3) + 12 * 3600e3;
+  assert.equal(cpuInfo({}, noon).mode, "roomy");
+  assert.equal(cpuInfo({ [`d:${D3}`]: String(2.5 * 60000) }, noon).mode, "normal", "полдня, 2,5 хв — ровно норма");
+  assert.equal(cpuInfo({ [`d:${D3}`]: String(3.5 * 60000) }, noon).mode, "eco");
+  assert.equal(cpuInfo({ [`d:${D3}`]: String(6 * 60000) }, noon).mode, "strict");
 
   // 28. /admin — статистика только владельцу (первый, кто нажал /start)
   const ownerId = await store.hget("meta", "owner");
