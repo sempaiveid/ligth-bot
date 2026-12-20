@@ -62,6 +62,7 @@ async function loadState(store: Store): Promise<State> {
 
 class Ctx {
   prompted = new Set<string>();
+  houseErr = new Map<string, string>(); // «нас. пункт|вулиця» → ошибка запроса домов в этом заходе
   dtek: Dtek;
   log: [string, string][] = [];
   send: Sender;
@@ -1017,6 +1018,8 @@ async function refreshAddresses(ctx: Ctx) {
     if (!a) continue;
     let rec: any, street: Record<string, any>;
     try {
+      const err = ctx.houseErr.get(`${a.city}|${a.street}`);
+      if (err) throw new Error(err); // не ответила при общем заходе — повторно браузер не открываем
       street = await ctx.dtek.houses(a.city, a.street, true);
       fetched.set(`${a.city}|${a.street}`, street);
       rec = street[a.house];
@@ -1307,11 +1310,14 @@ async function refreshFromSite(ctx: Ctx, t: number): Promise<boolean> {
     Object.assign(st.meta, meta);
     await store.hset("meta", meta);
     if ("fact" in st.meta) { await store.hdel("meta", "fact"); delete st.meta.fact; } // старый формат: весь график целиком
-    await refreshAddresses(ctx);
-    await refreshSchedules(ctx);
+    // Всё, что нужно с сайта, берём сразу и закрываем браузер: картинки и рассылка — уже без него (экономия процессора)
+    await prefetchHouses(ctx);
     if ((await ctx.dtek.streetsAge()) > 86400e3) {
       try { await ctx.dtek.streets(true); } catch (e: any) { console.log("справочник улиц:", String(e?.message || e)); }
     }
+    await ctx.dtek.close();
+    await refreshAddresses(ctx);
+    await refreshSchedules(ctx);
     await retryPending(ctx);
     return true;
   }
@@ -1324,6 +1330,18 @@ async function refreshFromSite(ctx: Ctx, t: number): Promise<boolean> {
       `<i>${esc(ctx.dtek.err).slice(0, 300)}</i>`);
   }
   return false;
+}
+
+const NIGHT_REFRESH_MIN = 29;
+
+/** Дома всех улиц подписчиков — одним заходом, пока браузер открыт. Ошибки запоминаем, чтобы не открывать его снова. */
+async function prefetchHouses(ctx: Ctx) {
+  const used = new Set(Object.values(ctx.st.users).flatMap((u) => (u.subs || []).filter((s) => s.addr).map((s) => s.addr!)));
+  const streets = new Map<string, [string, string]>();
+  for (const aid of used) { const a = ctx.st.addrs[aid]; if (a) streets.set(`${a.city}|${a.street}`, [a.city, a.street]); }
+  for (const [key, [city, street]] of [...streets.entries()].sort()) {
+    try { await ctx.dtek.houses(city, street, true); } catch (e: any) { ctx.houseErr.set(key, String(e?.message || e)); }
+  }
 }
 
 /** Кнопка «🔍 Нема світла? Перевірити ДТЕК»: сразу на сайт — не поменялся ли график, нет ли аварии по адресу. */
@@ -1398,7 +1416,9 @@ export async function tick(opts: { force?: boolean; morningNow?: boolean; store?
   const report: Record<string, any> = { users: Object.keys(st.users).length };
   try {
     await store.hset("meta", { last_tick: String(t) });
-    const stale = !st.meta.fact_at || t - Number(st.meta.fact_at) >= REFRESH_MIN * 60000;
+    // ночью (00:00–06:00) сайт проверяем раз в полчаса, а не каждые 15 минут — экономия бесплатных лимитов Vercel
+    const gap = parts(t).h < 6 ? NIGHT_REFRESH_MIN : REFRESH_MIN;
+    const stale = !st.meta.fact_at || t - Number(st.meta.fact_at) >= gap * 60000;
     if ((Object.keys(st.users).length && stale) || opts.force) {
       if (await refreshFromSite(ctx, t)) report.source = ctx.dtek.name;
       else report.error = ctx.dtek.err;

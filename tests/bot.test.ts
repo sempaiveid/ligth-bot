@@ -527,6 +527,17 @@ const main = async () => {
   assert.ok(rep.text.includes("ДТЕК показував аварію поруч (буд. 1/Б) орієнтовно до 10.12 о 11:30, а потім просто прибрав запис"), rep.text);
   show("кнопка после снятой записи", [rep]);
 
+  // ночью сайт проверяем раз в полчаса (экономия лимитов Vercel), днём — каждые 15 минут
+  const D3 = "2026-12-11";
+  at(D3, 2, 2); W.pages = 0; await tick();
+  assert.equal(W.pages, 1, "первая ночная проверка");
+  at(D3, 2, 17); await tick();
+  assert.equal(W.pages, 1, "через 15 минут ночью — пропуск");
+  at(D3, 2, 32); await tick();
+  assert.equal(W.pages, 2, "через 30 минут — проверка");
+  at(D3, 7, 2); await tick(); at(D3, 7, 17); await tick();
+  assert.equal(W.pages, 4, "утром снова каждые 15 минут");
+
   // 28. /admin — статистика только владельцу (первый, кто нажал /start)
   const ownerId = await store.hget("meta", "owner");
   m = await say(Number(ownerId), "/admin");

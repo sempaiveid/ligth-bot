@@ -86,6 +86,9 @@ const JS_AJAX = `async ([url, body, token]) => {
 type Fields = [string, string][];
 type Cached<T> = { at: number; data: T };
 
+/** Что браузеру грузить незачем: для графика нужны HTML, скрипты сайта и его проверка «вы не бот». */
+const BLOCK_TYPES = new Set(["image", "media", "font", "stylesheet", "texttrack", "manifest", "eventsource", "websocket"]);
+const BLOCK_HOSTS = /^https?:\/\/([^/]*\.)?(google-analytics\.com|googletagmanager\.com|doubleclick\.net|googleadservices\.com|googlesyndication\.com|hotjar\.(com|io)|facebook\.(net|com)|clarity\.ms|yandex\.(ru|net)|tiktok\.com)\/|^https?:\/\/www\.google\.com\/(rmkt|ccm|pagead)\//;
 const STREETS_TTL = 3 * 86400e3;   // справочник улиц меняется редко
 const HOUSES_TTL = 12 * 3600e3;    // дома и очереди на улице
 let memStreets: Cached<Record<string, string[]>> | null = null; // живёт, пока функция «тёплая»
@@ -238,8 +241,14 @@ export class Dtek {
     await this.page.setExtraHTTPHeaders({ "Accept-Language": "uk-UA,uk;q=0.9" });
     // какие запросы делает страница (xhr/fetch) — чтобы видеть, откуда берётся график
     const net: string[] = (this.debug.net = []);
+    // Лишнее не грузим: картинки, шрифты, стили, счётчики, запись сессий (Hotjar) — это основная работа процессора,
+    // а для графика нужны только HTML, скрипты сайта и его проверка «вы не бот».
+    await this.page.setRequestInterception(true);
     this.page.on("request", (r: any) => {
       if (["xhr", "fetch"].includes(r.resourceType()) && net.length < 40) net.push(`→ ${r.method()} ${r.url()} ${String(r.postData() || "").slice(0, 200)}`);
+      if (r.isInterceptResolutionHandled?.()) return;
+      if (BLOCK_TYPES.has(r.resourceType()) || BLOCK_HOSTS.test(r.url())) r.abort().catch(() => {});
+      else r.continue().catch(() => {});
     });
     this.page.on("response", async (r: any) => {
       try {
@@ -287,6 +296,7 @@ export class Dtek {
   /** Запрос к /ua/ajax из браузера. Защита сайта иногда отвечает «Request unsuccessful» —
    *  тогда открываем страницу заново (как человек, нажавший «обновить») и пробуем ещё. */
   private async browserAjax(body: string): Promise<any> {
+    if (!this.page) await this.openBrowser(); // браузер уже закрыли, а запрос всё-таки нужен
     let last: any;
     for (let attempt = 0; attempt < 3; attempt++) {
       if (attempt) {
@@ -398,9 +408,12 @@ export class Dtek {
     return this.housesCache.get(key)!;
   }
 
+  /** Браузер больше не нужен (всё взяли) — закрыть, чтобы не жёг процессор, пока бот рассылает сообщения. */
   async close() {
     try {
       await this.browser?.close();
     } catch { /* уже закрыт */ }
+    this.browser = null;
+    this.page = null;
   }
 }

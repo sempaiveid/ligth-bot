@@ -61,6 +61,11 @@ srv.listen(0, async () => {
       assert.ok(hs["1/А"], JSON.stringify(hs));
       assert.deepEqual(seen.filter((x) => !x.startsWith("getCekText")), ["getHomeNum:blocked", "getHomeNum:true"]);
       console.log("  блокировка → страница заново → ок", seen);
+      // браузер закрыли после общего захода, а запрос понадобился (например, новый адрес) — откроется снова
+      await d.close();
+      const hs2 = await d.houses("с. Лиманка", "вул. Третя", true);
+      assert.ok(hs2["1/А"], JSON.stringify(hs2));
+      console.log("  после закрытия браузер открылся снова — ок");
       // кэш в базе: второй клиент с той же базой берёт справочник и дома без сайта и без браузера
       const { MemoryStore } = await import("../lib/store");
       const store = new MemoryStore();
