@@ -66,6 +66,9 @@ srv.listen(0, async () => {
       const hs2 = await d.houses("с. Лиманка", "вул. Третя", true);
       assert.ok(hs2["1/А"], JSON.stringify(hs2));
       console.log("  после закрытия браузер открылся снова — ок");
+      await d.close();
+      console.log("  процессор Chromium:", d.lastBrowser);
+      assert.ok(d.lastBrowser && d.lastBrowser.cpuMs !== null && d.lastBrowser.cpuMs > 0, "процессорное время браузера измерено");
       // кэш в базе: второй клиент с той же базой берёт справочник и дома без сайта и без браузера
       const { MemoryStore } = await import("../lib/store");
       const store = new MemoryStore();

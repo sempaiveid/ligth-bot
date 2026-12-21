@@ -1,3 +1,4 @@
+import { readdirSync, readFileSync } from "node:fs";
 import { addBrowserMs } from "./usage";
 import { BASE, UA } from "./config";
 import type { Store } from "./store";
@@ -87,6 +88,37 @@ const JS_AJAX = `async ([url, body, token]) => {
 type Fields = [string, string][];
 type Cached<T> = { at: number; data: T };
 
+/**
+ * Процессорное время Chromium со всеми его процессами (Linux: /proc/<pid>/stat, utime+stime в тиках по 10 мс).
+ * process.cpuUsage() видит только Node, а Vercel считает весь процессор функции.
+ */
+function browserCpuMs(browser: any): number | null {
+  try {
+    const pid = browser?.process?.()?.pid;
+    if (!pid) return null;
+    const procs = new Map<number, { ppid: number; ticks: number }>();
+    for (const d of readdirSync("/proc")) {
+      if (!/^\d+$/.test(d)) continue;
+      try {
+        const st = readFileSync(`/proc/${d}/stat`, "utf8");
+        const f = st.slice(st.lastIndexOf(")") + 2).split(" "); // поля с 3-го: state, ppid, … utime(14), stime(15)
+        procs.set(Number(d), { ppid: Number(f[1]), ticks: Number(f[11]) + Number(f[12]) });
+      } catch { /* процесс уже завершился */ }
+    }
+    if (!procs.has(pid)) return null;
+    const tree = new Set([pid]);
+    for (let grew = true; grew;) {
+      grew = false;
+      for (const [p, x] of procs) if (!tree.has(p) && tree.has(x.ppid)) { tree.add(p); grew = true; }
+    }
+    let ticks = 0;
+    for (const p of tree) ticks += procs.get(p)!.ticks;
+    return ticks * 10;
+  } catch {
+    return null;
+  }
+}
+
 /** Что браузеру грузить незачем: для графика нужны HTML, скрипты сайта и его проверка «вы не бот». */
 const BLOCK_TYPES = new Set(["image", "media", "font", "stylesheet", "texttrack", "manifest", "eventsource", "websocket"]);
 const BLOCK_HOSTS = /^https?:\/\/([^/]*\.)?(google-analytics\.com|googletagmanager\.com|doubleclick\.net|googleadservices\.com|googlesyndication\.com|hotjar\.(com|io)|facebook\.(net|com)|clarity\.ms|yandex\.(ru|net)|tiktok\.com)\/|^https?:\/\/www\.google\.com\/(rmkt|ccm|pagead)\//;
@@ -106,6 +138,7 @@ export class Dtek {
   private browser: any = null;
   private page: any = null;
   private browserAt = 0; // когда запустили Chromium — для учёта процессора
+  lastBrowser: { cpuMs: number | null; wallMs: number } | null = null;
   /** Свой первый запрос страницы к /ua/ajax ответил — после этого защита сайта пропускает и наши. */
   private pageAjax: Promise<void> | null = null;
   private streetsCache: Record<string, string[]> | null = null;
@@ -413,10 +446,15 @@ export class Dtek {
 
   /** Браузер больше не нужен (всё взяли) — закрыть, чтобы не жёг процессор, пока бот рассылает сообщения. */
   async close() {
+    // настоящее процессорное время Chromium (до закрытия, пока процессы живы); если не вышло — время работы
+    const cpu = this.browser ? browserCpuMs(this.browser) : null;
     try {
       await this.browser?.close();
     } catch { /* уже закрыт */ }
-    if (this.browserAt) addBrowserMs(Date.now() - this.browserAt);
+    if (this.browserAt) {
+      this.lastBrowser = { cpuMs: cpu, wallMs: Date.now() - this.browserAt };
+      addBrowserMs(cpu ?? this.lastBrowser.wallMs);
+    }
     this.browserAt = 0;
     this.browser = null;
     this.page = null;
