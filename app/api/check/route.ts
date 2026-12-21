@@ -80,6 +80,7 @@ export async function GET(req: Request) {
       }
     } finally {
       await d.close();
+      out.dtek.browserCpu = d.lastBrowser; // процессор Chromium против времени работы
     }
   }
   if (q.get("geo")) {
