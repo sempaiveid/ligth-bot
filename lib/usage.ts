@@ -38,7 +38,10 @@ export type CpuInfo = { mode: CpuMode; todayMs: number; last30Ms: number; pace: 
  * Режим по расходу. pace — во сколько раз расход за последние сутки больше дневной нормы.
  * roomy ≤ 0,6 · normal ≤ 1 · eco ≤ 1,6 · strict — больше, или за 30 дней уже 80% месячного лимита.
  */
-export function cpuInfo(usage: Record<string, string>, t: number): CpuInfo {
+const ORDER: CpuMode[] = ["roomy", "normal", "eco", "strict"];
+const UPPER: Record<CpuMode, number> = { roomy: 0.6, normal: 1, eco: 1.6, strict: Infinity };
+
+export function cpuInfo(usage: Record<string, string>, t: number, prev?: CpuMode): CpuInfo {
   const td = today(t), p = parts(t);
   const frac = (p.h * 60 + p.mi) / 1440;
   const day = (d: string) => Number(usage[`d:${d}`] || 0);
@@ -49,8 +52,13 @@ export function cpuInfo(usage: Record<string, string>, t: number): CpuInfo {
   const pace = Math.max(last24 / budget, todayMs / (budget * Math.max(frac, 0.25)));
   let last30Ms = 0;
   for (let i = 0; i < 30; i++) last30Ms += day(addDays(td, -i));
-  const mode: CpuMode = last30Ms > MONTH_CPU_MS * 0.8 ? "strict"
-    : pace <= 0.6 ? "roomy" : pace <= 1 ? "normal" : pace <= 1.6 ? "eco" : "strict";
+  let mode: CpuMode = ORDER.find((m) => pace <= UPPER[m])!;
+  // Запас на возврат: в более частый режим — только когда расход заметно ниже порога, иначе режим «прыгает»
+  // туда-сюда на каждой проверке (и частота вместе с ним).
+  if (prev && ORDER.indexOf(mode) < ORDER.indexOf(prev)) {
+    while (ORDER.indexOf(mode) < ORDER.indexOf(prev) && pace > UPPER[mode] * 0.8) mode = ORDER[ORDER.indexOf(mode) + 1];
+  }
+  if (last30Ms > MONTH_CPU_MS * 0.8) mode = "strict";
   return { mode, todayMs, last30Ms, pace, dayBudgetMs: budget };
 }
 

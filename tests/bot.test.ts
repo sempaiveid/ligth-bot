@@ -548,7 +548,7 @@ const main = async () => {
   at(D3, 9, 2); W.pages = 0; m = await tick();
   assert.equal(W.pages, 0, "суровый режим: прошло меньше 2 часов с проверки — сайт не трогаем");
   const cpuMsg = m.find((x) => x.uid === owner && x.text.includes("Ліміти Vercel"));
-  assert.ok(cpuMsg && cpuMsg.text.includes("суворий") && cpuMsg.text.includes("20.0 хв"), JSON.stringify(m.map((x) => x.text.slice(0, 80))));
+  assert.ok(cpuMsg && cpuMsg.text.includes("раз на 2 години") && cpuMsg.text.includes("20.0 хв"), JSON.stringify(m.map((x) => x.text.slice(0, 80))));
   assert.ok(!m.some((x) => x.uid !== owner && x.text.includes("Ліміти")), "остальным — ничего");
   show("перерасход лимита", [cpuMsg!]);
   at(D3, 9, 20); m = await tick();
@@ -557,7 +557,15 @@ const main = async () => {
   assert.ok(m[0].text.includes("Ліміти Vercel") && m[0].text.includes("Сьогодні: <b>20.0 хв</b> з норми 5.0 хв"), m[0].text);
   await store.hdel("usage", `d:${D3}`);
   at(D3, 9, 32); m = await tick();
-  assert.ok(m.some((x) => x.uid === owner && x.text.includes("✅ <b>Ліміти Vercel:</b> режим «звичайний")), JSON.stringify(m.map((x) => x.text.slice(0, 80))));
+  assert.ok(!m.some((x) => x.text.includes("Ліміти Vercel")), "возврат к обычной частоте — без сообщений (видно в /admin)");
+  assert.equal(await store.hget("meta", "cpu_mode"), "roomy");
+  // снова перерасход в тот же день — второй раз не пишем
+  await store.hset("usage", { [`d:${D3}`]: String(20 * 60000) });
+  at(D3, 9, 47); m = await tick();
+  assert.equal(await store.hget("meta", "cpu_mode"), "strict");
+  assert.ok(!m.some((x) => x.text.includes("Ліміти Vercel")), "о «суворому» — не чаще раза в день");
+  await store.hdel("usage", `d:${D3}`);
+  at(D3, 10, 2); await tick();
   // режимы по темпу расхода
   const { cpuInfo } = await import("../lib/usage");
   const noon = localToMs(D3) + 12 * 3600e3;
@@ -565,6 +573,10 @@ const main = async () => {
   assert.equal(cpuInfo({ [`d:${D3}`]: String(2.5 * 60000) }, noon).mode, "normal", "полдня, 2,5 хв — ровно норма");
   assert.equal(cpuInfo({ [`d:${D3}`]: String(3.5 * 60000) }, noon).mode, "eco");
   assert.equal(cpuInfo({ [`d:${D3}`]: String(6 * 60000) }, noon).mode, "strict");
+  // запас на возврат: из «економного» в «ощадний» — только когда расход ниже 80% нормы, иначе режим прыгает
+  assert.equal(cpuInfo({ [`d:${D3}`]: String(2.3 * 60000) }, noon, "eco").mode, "eco", "0,92 нормы — остаёмся");
+  assert.equal(cpuInfo({ [`d:${D3}`]: String(1.9 * 60000) }, noon, "eco").mode, "normal", "0,76 нормы — можно чаще");
+  assert.equal(cpuInfo({ [`d:${D3}`]: String(2.3 * 60000) }, noon, "roomy").mode, "normal", "хуже — сразу");
 
   // 28. /admin — статистика только владельцу (первый, кто нажал /start)
   const ownerId = await store.hget("meta", "owner");

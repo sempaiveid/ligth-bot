@@ -548,7 +548,7 @@ function adminText(st: State, t: number): string {
   ];
   if (fail) lines.push(`❌ Невдалих поспіль: <b>${fail}</b>` + (st.meta.last_err ? `\n<i>${esc(String(st.meta.last_err).slice(0, 160))}</i>` : ""));
   if (st.meta.last_update) lines.push(`🔄 ДТЕК оновлював графік: ${esc(updWhen(st.meta.last_update, td))}`);
-  const cpu = cpuInfo(st.usage, t);
+  const cpu = cpuInfo(st.usage, t, st.meta.cpu_mode as CpuMode | undefined);
   lines.push("", "⚙️ <b>Ліміти Vercel</b> (4 год процесора на місяць)",
     `Сьогодні: <b>${fmtCpu(cpu.todayMs)}</b> з норми ${fmtCpu(cpu.dayBudgetMs)} · за 30 днів: ${fmtCpu(cpu.last30Ms)}`,
     `Режим: ${MODE_NAME[cpu.mode]}`,
@@ -1350,16 +1350,23 @@ function soonSwitch(st: State, t: number): boolean {
 }
 
 /** Режим расхода сменился — сказать владельцу (один раз на смену). */
+/**
+ * Режим расхода сменился — запомнить. Владельцу пишем только о «суворому» режиме и не чаще раза в день
+ * (обычные переходы между частотами видны в /admin — сообщения о них только мешали).
+ */
 async function cpuModeChanged(ctx: Ctx, cpu: CpuInfo) {
   const prev = (ctx.st.meta.cpu_mode || "roomy") as CpuMode;
   if (prev === cpu.mode) return;
   ctx.st.meta.cpu_mode = cpu.mode;
-  await ctx.store.hset("meta", { cpu_mode: cpu.mode });
-  const rank: Record<CpuMode, number> = { roomy: 0, normal: 1, eco: 2, strict: 3 };
-  const worse = rank[cpu.mode] > rank[prev];
-  await ctx.owner(`${worse ? "⚙️" : "✅"} <b>Ліміти Vercel:</b> режим «${MODE_NAME[cpu.mode]}».\n` +
-    `Сьогодні витрачено ${fmtCpu(cpu.todayMs)} процесора з норми ${fmtCpu(cpu.dayBudgetMs)} на день` +
-    (worse ? " — частоту перевірок сайту зменшено, щоб безкоштовного ліміту вистачило на місяць." : "."), { quiet: true });
+  const upd: Record<string, string> = { cpu_mode: cpu.mode };
+  const td = today();
+  if (cpu.mode === "strict" && ctx.st.meta.owner && ctx.st.meta.cpu_note !== td) {
+    upd.cpu_note = ctx.st.meta.cpu_note = td;
+    await ctx.put(ctx.st.meta.owner, "cpu", `⚙️ <b>Ліміти Vercel:</b> бот витрачає забагато процесора ` +
+      `(сьогодні ${fmtCpu(cpu.todayMs)} з норми ${fmtCpu(cpu.dayBudgetMs)}), тож до кінця дня перевіряє сайт ДТЕК раз на 2 години. ` +
+      "Нагадування й кнопка перевірки працюють як завжди. Подробиці — /admin.", { quiet: true });
+  }
+  await ctx.store.hset("meta", upd);
 }
 const fmtCpu = (ms: number) => ms >= 3600e3 ? `${(ms / 3600e3).toFixed(1)} год` : ms >= 60000 ? `${(ms / 60000).toFixed(1)} хв` : `${Math.round(ms / 1000)} с`;
 
@@ -1389,7 +1396,7 @@ async function checkNow(ctx: Ctx, uid: string) {
     Object.assign(ctx.st, await loadState(ctx.store)); // после ожидания — свежие данные из базы
     const t = now();
     for (const g of Object.keys(userGroups(ctx.st, uid))) before[g] = JSON.stringify(ctx.st.gsched[g] || {});
-    const fresh = cpuInfo(ctx.st.usage, t).mode === "strict" ? 10 : 2; // при перерасходе лимита — не чаще раза в 10 минут
+    const fresh = cpuInfo(ctx.st.usage, t, ctx.st.meta.cpu_mode as CpuMode | undefined).mode === "strict" ? 10 : 2; // при перерасходе лимита — не чаще раза в 10 минут
     const recent = !!ctx.st.meta.fact_at && t - Number(ctx.st.meta.fact_at) < fresh * 60000; // только что смотрели — не дёргаем сайт
     // сайт блокирует бота, и последняя попытка была только что — не ждём ещё раз, отвечаем по последнему графику
     const blocked = Number(ctx.st.meta.fail || 0) > 0 && t - Number(ctx.st.meta.last_tick || 0) < 5 * 60000;
@@ -1447,7 +1454,7 @@ export async function tick(opts: { force?: boolean; morningNow?: boolean; store?
   try {
     await store.hset("meta", { last_tick: String(t) });
     // Как часто ходить на сайт — по расходу процессора (бесплатный лимит Vercel) и по тому, скоро ли включение/отключение
-    const cpu = cpuInfo(st.usage, t);
+    const cpu = cpuInfo(st.usage, t, st.meta.cpu_mode as CpuMode | undefined);
     report.cpu = cpu.mode;
     await cpuModeChanged(ctx, cpu);
     const { gap, events } = siteGap(cpu.mode, parts(t).h < 6);
